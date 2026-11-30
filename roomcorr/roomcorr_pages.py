@@ -27,7 +27,7 @@ def kind_name(k):
 
 
 def pos_name(p):
-    return {1: "中央", 2: "左 30 cm", 3: "右 30 cm"}.get(p, f"低音位置 {p}")
+    return {1: "中央", 2: "左 30 cm", 3: "右 30 cm"}.get(p, f"位置 {p}")
 
 
 class LabeledSlider(QWidget):
@@ -184,16 +184,16 @@ class MeasurePage(QWidget):
         return kinds_for(self.win.mcfg["nsub"])
 
     def positions(self):
-        n = self.win.mcfg["npos"] if self.win.mcfg["nsub"] else 3
-        return positions_for(max(3, n))
+        m = self.win.mcfg
+        return positions_for(max(3, int(m.get("npos_main", 3)), m["npos"] if m["nsub"] else 0))
 
     def on_cell(self, kind, pos):
-        if (kind, pos) in set(tasks_for(self.win.mcfg["nsub"], self.win.mcfg["npos"])):
+        if (kind, pos) in set(self.win.tasks()):
             self.sel = (kind, pos)
             self.refresh()
 
     def on_mic(self, pos):
-        if (self.sel[0], pos) in set(tasks_for(self.win.mcfg["nsub"], self.win.mcfg["npos"])):
+        if (self.sel[0], pos) in set(self.win.tasks()):
             self.sel = (self.sel[0], pos)
             self.refresh()
 
@@ -206,7 +206,7 @@ class MeasurePage(QWidget):
     def refresh(self):
         w = self.win
         kinds, poss = self.kinds(), self.positions()
-        valid = set(tasks_for(w.mcfg["nsub"], w.mcfg["npos"]))
+        valid = set(w.tasks())
         self.matrix.rebuild([(k, n) for k, n in kinds], [(p, pos_name(p)) for p, _ in poss])
         done = 0
         for (k, p), cell in self.matrix.cells.items():
@@ -335,7 +335,7 @@ class AnalysisPage(QWidget):
     def refresh_matrix(self):
         w = self.win
         kinds = [k for k in kinds_for(w.mcfg["nsub"]) if not k[0].startswith("S")]
-        poss = positions_for(3)
+        poss = positions_for(max(3, int(w.mcfg.get("npos_main", 3))))
         self.matrix.rebuild(kinds, [(p, pos_name(p)) for p, _ in poss])
         for (k, p), cell in self.matrix.cells.items():
             has = bool(w.session and w.session.has(k, p))

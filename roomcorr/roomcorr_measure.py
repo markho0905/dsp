@@ -17,15 +17,19 @@ def kinds_for(n_subs):
 
 
 def positions_for(n):
-    return POSITIONS + [(i, f"低音位置 {i}（聆聽區內自訂）") for i in range(4, n + 1)]
+    return POSITIONS + [(i, f"位置 {i}（聆聽區內自訂）") for i in range(4, n + 1)]
 
 
-def tasks_for(n_subs, n_pos):
-    """(kind, pos) in measuring order: mains at positions 1-3 (L, R, L+R), subs at positions 1..n_pos."""
+def tasks_for(n_subs, n_pos, n_main=3):
+    """(kind, pos) in measuring order.  Mains: L, R and L+R at positions 1-3, plus L and R at the extra positions
+    4..n_main (more positions make the multi-position / MIMO / modal designs more robust); subs at 1..n_pos."""
     out = []
-    for pos, _ in positions_for(max(n_pos, 3)):
+    n_all = max(3, n_main, n_pos if n_subs else 0)
+    for pos, _ in positions_for(n_all):
         if pos <= 3:
             out += [(k, pos) for k, _ in KINDS]
+        elif pos <= n_main:
+            out += [("L", pos), ("R", pos)]
         out += [(f"S{i}", pos) for i in range(1, n_subs + 1) if pos <= n_pos]
     return out
 

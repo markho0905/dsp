@@ -216,6 +216,7 @@ class MeasureDialog(QDialog):
         self.rep = spin(1, 4, m["rep"])
         self.nsub = spin(0, 4, m["nsub"])
         self.npos = spin(3, 9, m["npos"])
+        self.npos_main = spin(3, 9, m.get("npos_main", 3))
         self.subch = [spin(1, 64, v) for v in m["subch"]]
         f.addRow("輸出裝置（DAC）", self.out)
         b_rs = QPushButton("找不到裝置？重新掃描")
@@ -228,6 +229,7 @@ class MeasureDialog(QDialog):
         f.addRow("掃頻長度", self.dur)
         f.addRow("掃頻音量", self.level)
         f.addRow("每項重複次數", self.rep)
+        f.addRow("主喇叭量測位置數（3＝中央與左右 30 cm；多量幾個聆聽區內的位置，多點／MIMO／模態等化會更穩）", self.npos_main)
         f.addRow("低音砲數量（0＝不量）", self.nsub)
         f.addRow("低音砲測量位置數", self.npos)
         for i, s in enumerate(self.subch):
@@ -253,7 +255,7 @@ class MeasureDialog(QDialog):
         m = self.win.mcfg
         m.update(m_out=self.out.currentText(), mic_ch=self.micch.value(), lout=self.lout.value(), rout=self.rout.value(),
                  rate=self.rate.currentData(), dur=self.dur.currentData(), level=self.level.value(),
-                 rep=self.rep.value(), nsub=self.nsub.value(), npos=self.npos.value(),
+                 rep=self.rep.value(), nsub=self.nsub.value(), npos=self.npos.value(), npos_main=self.npos_main.value(),
                  subch=[s.value() for s in self.subch])
         self.win.save_cfg()
         self.win.measureChanged.emit()
@@ -574,7 +576,7 @@ class MainWindow(QMainWindow):
             m_in = next((d["name"] for d in self.devs if d["max_input_channels"] >= 1 and d["max_output_channels"] == 0
                          and "blackhole" not in d["name"].lower()), self.mic_devices[0] if self.mic_devices else "")
         self.mcfg = dict(m_in=m_in, m_out=a_out, mic_ch=1, lout=1, rout=2, rate=48000, dur=8, level=-24, rep=1,
-                         nsub=0, npos=5, subch=[3, 4, 5, 6])
+                         nsub=0, npos=5, npos_main=3, subch=[3, 4, 5, 6])
         self.mcfg.update(saved)
         self.mcfg["m_in"] = saved.get("m_in") or m_in
         self.bass_cfg = dict(fc=80.0, fam="linkwitz-riley", order=4, phase="linear", method="mso", main="design",
@@ -919,11 +921,15 @@ class MainWindow(QMainWindow):
         self.save_cfg()
         self.measureChanged.emit()
 
+    def tasks(self):
+        m = self.mcfg
+        return tasks_for(m["nsub"], m["npos"], int(m.get("npos_main", 3)))
+
     def start_measure(self, only=None):
         if self.measuring or self.mworker is not None:
             return
         s = self.ensure_session()
-        every = tasks_for(self.mcfg["nsub"], self.mcfg["npos"])
+        every = self.tasks()
         queue = [x for x in every if (x == only if only else not s.has(*x))]
         if only is None and not queue:
             if QMessageBox.question(self, "重新測量", "所有項目都已測量。要全部重測嗎？") != QMessageBox.Yes:

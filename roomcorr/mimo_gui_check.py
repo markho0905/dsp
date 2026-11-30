@@ -166,6 +166,24 @@ def main():
     pb = Profile.from_folder(bass_dir, fs)
     assert pb.n_out == 3 and len(pb.outputs[0]["paths"]) == 2
     print("bass-managed profile with support paths:", sorted(os.listdir(bass_dir)))
+    # ---- mains measured at 5 positions (measurement setting "主喇叭量測位置數")
+    w.mcfg["npos_main"] = 5
+    tasks = w.tasks()
+    assert ("L", 5) in tasks and ("R", 4) in tasks and ("LR", 4) not in tasks, tasks
+    sess5 = Session(os.path.join(SESS_DIR, "synthetic5"))
+    mics5 = {**mics, 4: (2.6, 2.6, 1.15), 5: (2.6, 3.4, 1.15)}
+    for pos, mp in mics5.items():
+        for i, c in enumerate("LR"):
+            full = np.concatenate([np.zeros(int(0.1 * fs)), S.room_ir(fs, spk[c], mp, seed=10 * pos + i), np.zeros(int(0.3 * fs))])
+            sess5.save(c, pos, full, fs, 60.0)
+    w.session, w.analysis, w.design_result = sess5, None, None
+    w.pages["measure"].refresh()
+    assert w.pages["measure"].badge.text() == f"已完成 10 / {len(tasks)}", w.pages["measure"].badge.text()
+    w.run_analysis()
+    wait_for(app, lambda: w.analysis is not None, what="5-position analysis")
+    wait_for(app, lambda: w.design_result is not None and w.dworker is None, what="5-position design")
+    assert len(w.analysis.pairs) == 5 and w.design_result.mimo_used
+    print("5 positions:", [l for l in w.analysis.design_text(w.design_result) if l.startswith("MIMO")][0][:120])
     print("\nOK: MIMO design, display, export and real-time engine all work with the support paths.")
     w.close()
     return 0
