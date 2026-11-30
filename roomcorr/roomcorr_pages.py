@@ -11,7 +11,8 @@ from scipy.fft import rfftfreq
 import roomcorr as R
 import roomcorr_analysis as A
 import roomcorr_dsp as D
-from roomcorr_measure import KINDS, kinds_for, positions_for, tasks_for
+from roomcorr_measure import KINDS, kinds_for, list_sessions, positions_for, tasks_for
+from roomcorr_paths import SESS_DIR
 from roomcorr_tabs import FAMILIES, Worker
 from roomcorr_theme import (BRIGHT, COBALT, MUTED, ORANGE, TEXT, Card, DashedMeter, GradientButton, LegendChip,
                             MatrixView, MicView, RadioCard, Segmented, Toggle, ToggleBanner, h_title)
@@ -105,6 +106,22 @@ class MeasurePage(QWidget):
         b.clicked.connect(win.open_measure_settings)
         top.addWidget(b)
         root.addLayout(top)
+        srow = QHBoxLayout()
+        t = QLabel("量測資料")
+        t.setStyleSheet("font-weight:700;")
+        srow.addWidget(t)
+        self.cb_sess = QComboBox()
+        self.cb_sess.setMinimumWidth(260)
+        self.cb_sess.activated.connect(lambda i: win.open_session(self.cb_sess.itemText(i)))
+        srow.addWidget(self.cb_sess, 1)
+        self.b_sess = []
+        for label, fn in (("新量測…", win.prompt_new_session), ("重新命名…", win.rename_session),
+                          ("另存新檔…", win.save_session_as)):
+            bb = GradientButton(label, "outline")
+            bb.clicked.connect(fn)
+            srow.addWidget(bb)
+            self.b_sess.append(bb)
+        root.addLayout(srow)
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -234,6 +251,19 @@ class MeasurePage(QWidget):
             self.cb_in.setCurrentIndex(i)
         self.cb_in.blockSignals(False)
         self.cal.setText(os.path.basename(w.mic_cal) if w.mic_cal else "（未使用）— 點此選擇")
+        self.cb_sess.blockSignals(True)
+        self.cb_sess.clear()
+        names = list_sessions(SESS_DIR)
+        cur = w.session.name if w.session else ""
+        if cur and cur not in names:
+            names.insert(0, cur)
+        self.cb_sess.addItems(names or ["（尚未量測，按「新量測…」或直接開始量測）"])
+        if cur:
+            self.cb_sess.setCurrentText(cur)
+        self.cb_sess.setEnabled(bool(names) and not w.measuring)
+        self.cb_sess.blockSignals(False)
+        for i, bb in enumerate(self.b_sess):
+            bb.setEnabled(not w.measuring and (i == 0 or w.session is not None))
 
     def set_progress(self, frac, text):
         self.bar.setValue(int(frac * 100))
@@ -699,6 +729,10 @@ class ExportPage(QWidget):
         row.addWidget(t)
         row.addStretch(1)
         c.v.addLayout(row)
+        c.v.addWidget(row_label("檔名（每個模式各自記住；儲存時也會再問一次）"))
+        self.prefix = QLineEdit(win.export_prefix())
+        self.prefix.editingFinished.connect(lambda: win.set_export_prefix(self.prefix.text()))
+        c.v.addWidget(self.prefix)
         c.v.addWidget(row_label("將寫出的檔案"))
         self.files = QLabel("")
         self.files.setStyleSheet(f"font-family:Menlo,monospace;font-size:13px;background:#F6F8FC;border-radius:10px;padding:12px;")
@@ -757,6 +791,8 @@ class ExportPage(QWidget):
 
     def sync(self):
         w = self.win
+        if not self.prefix.hasFocus():
+            self.prefix.setText(w.export_prefix())
         names = w.export_file_names()
         folder = self.folder.text()
         lines = []

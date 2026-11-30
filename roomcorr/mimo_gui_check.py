@@ -184,6 +184,39 @@ def main():
     wait_for(app, lambda: w.design_result is not None and w.dworker is None, what="5-position design")
     assert len(w.analysis.pairs) == 5 and w.design_result.mimo_used
     print("5 positions:", [l for l in w.analysis.design_text(w.design_result) if l.startswith("MIMO")][0][:120])
+    # ---- user-chosen names: exported filters and measurement data
+    answers = iter([("我的濾波器 v1", True)])
+    RA.QInputDialog.getText = staticmethod(lambda *a, **k: next(answers))
+    out2 = tempfile.mkdtemp(prefix="roomcorr-export2-")
+    w.export_cfg.update(folder=out2, ask=False)
+    w.export_current()
+    for _ in range(10):
+        app.processEvents()
+    names2 = sorted(os.listdir(out2))
+    assert names2 == ["我的濾波器 v1_L.wav", "我的濾波器 v1_L_fromR.wav", "我的濾波器 v1_R.wav", "我的濾波器 v1_R_fromL.wav"], names2
+    assert w.pages["export"].prefix.text() == "我的濾波器 v1"
+    answers = iter([("客廳 5點/1130", True), ("客廳 5點 改名", True), ("客廳 備份", True)])
+    w.prompt_new_session()
+    assert w.session.name == "客廳 5點_1130", w.session.name            # "/" made safe
+    w.rename_session()
+    assert w.session.name == "客廳 5點 改名" and os.path.isdir(w.session.root)
+    w.open_session("synthetic5")
+    w.save_session_as()
+    assert w.session.name == "客廳 備份" and w.session.has("L", 5)
+    w.pages["measure"].refresh()
+    items = [w.pages["measure"].cb_sess.itemText(i) for i in range(w.pages["measure"].cb_sess.count())]
+    assert {"客廳 備份", "客廳 5點 改名", "synthetic5"} <= set(items), items
+    print("named export:", names2, "| sessions:", items)
+    wait_for(app, lambda: w.aworker is None and w.dworker is None, what="background work after session switch")
+    assert w.analysis is not None and w.session.name == "客廳 備份"
+    if a.shots:
+        for page in ("measure", "export"):
+            w.goto(page)
+            w.pages[page].refresh() if page == "measure" else w.pages[page].sync()
+            for _ in range(20):
+                app.processEvents()
+                time.sleep(0.02)
+            w.grab().save(os.path.join(a.shots, f"{page}.png"))
     print("\nOK: MIMO design, display, export and real-time engine all work with the support paths.")
     w.close()
     return 0

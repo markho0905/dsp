@@ -11,7 +11,8 @@ import numpy as np
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar,
+                               QFormLayout, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+                               QProgressBar,
                                QPushButton, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 from scipy import signal
@@ -21,7 +22,8 @@ import roomcorr as R
 import roomcorr_analysis as A
 import roomcorr_dsp as D
 from roomcorr_engine import Engine, Profile
-from roomcorr_measure import Session, kinds_for, level_check, list_sessions, run_sweep, tasks_for, positions_for
+from roomcorr_measure import (Session, kinds_for, level_check, list_sessions, run_sweep, safe_name, tasks_for,
+                              positions_for, unique_dir)
 from roomcorr_pages import (AnalysisPage, BassPage, ExportPage, FilterPage, MeasurePage, TargetPage, kind_name,
                             pos_name)
 from roomcorr_paths import APP_DIR, LOG_FILE, PROFILE_DIR, SESS_DIR
@@ -911,15 +913,85 @@ class MainWindow(QMainWindow):
 
     def ensure_session(self):
         if self.session is None:
-            self.new_session()
+            self.new_session(self.ask_name("新量測", "這次量測要叫什麼名字？", time.strftime("%Y%m%d-%H%M%S")))
         return self.session
 
-    def new_session(self):
-        self.session = Session(os.path.join(SESS_DIR, time.strftime("%Y%m%d-%H%M%S")))
+    def ask_name(self, title, label, default):
+        """Ask for a file / folder name; returns a safe name (default when cancelled or empty)."""
+        text, ok = QInputDialog.getText(self, title, label, text=default)
+        return safe_name(text, default) if ok else default
+
+    def new_session(self, name=None):
+        name = safe_name(name or "", time.strftime("%Y%m%d-%H%M%S"))
+        self.session = Session(unique_dir(SESS_DIR, name))
         self.analysis = None
         self.design_result = None
         self.save_cfg()
         self.measureChanged.emit()
+
+    # ---- measurement data (sessions): new / open / rename / save as, each with a user-chosen name
+    def prompt_new_session(self):
+        if self.measuring:
+            return
+        name, ok = QInputDialog.getText(self, "新量測", "這次量測要叫什麼名字？（例如：客廳 5 點 1130）",
+                                        text=time.strftime("%Y%m%d-%H%M%S"))
+        if ok:
+            self.new_session(name)
+            self.status(f"已建立新量測「{self.session.name}」")
+
+    def open_session(self, name):
+        if self.measuring or not name or (self.session is not None and self.session.name == name):
+            return
+        path = os.path.join(SESS_DIR, name)
+        if not os.path.isdir(path):
+            return
+        self.session = Session(path)
+        self.analysis = None
+        self.design_result = None
+        self.save_cfg()
+        self.measureChanged.emit()
+        s = self.session
+        if any(s.has("L", p) for p in (1, 2, 3)) and any(s.has("R", p) for p in (1, 2, 3)):
+            self.run_analysis()
+
+    def rename_session(self):
+        s = self.session
+        if s is None or self.measuring:
+            return
+        name, ok = QInputDialog.getText(self, "重新命名量測", "新的名稱：", text=s.name)
+        name = safe_name(name, "")
+        if not ok or not name or name == s.name:
+            return
+        dst = unique_dir(SESS_DIR, name)
+        try:
+            os.rename(s.root, dst)
+        except OSError as e:
+            QMessageBox.warning(self, "無法重新命名", str(e))
+            return
+        self.session = Session(dst)
+        self.save_cfg()
+        self.measureChanged.emit()
+        self.status(f"已重新命名為「{self.session.name}」")
+
+    def save_session_as(self):
+        import shutil
+        s = self.session
+        if s is None or self.measuring:
+            return
+        name, ok = QInputDialog.getText(self, "另存量測資料", "存成的名稱：", text=f"{s.name} 副本")
+        name = safe_name(name, "")
+        if not ok or not name:
+            return
+        dst = unique_dir(SESS_DIR, name)
+        try:
+            shutil.copytree(s.root, dst)
+        except OSError as e:
+            QMessageBox.warning(self, "無法另存", str(e))
+            return
+        self.session = Session(dst)                 # keep working on the copy; the analysis is the same data
+        self.save_cfg()
+        self.measureChanged.emit()
+        self.status(f"已另存為「{self.session.name}」")
 
     def tasks(self):
         m = self.mcfg
@@ -1033,10 +1105,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ analysis / design
     def run_analysis(self):
         if self.aworker is not None:
+            self.a_dirty = True                  # re-run for the current session when the running one finishes
             return
         s = self.session
         if s is None:
             return
+        self.a_for = s.root
         meas, both, fs = s.load()
         if not meas["L"] or not meas["R"]:
             self.status("至少需要左、右喇叭各一個位置的測量。")
@@ -1051,6 +1125,10 @@ class MainWindow(QMainWindow):
 
     def _analysis_done(self, an):
         self.aworker = None
+        if getattr(self, "a_dirty", False) or self.session is None or self.session.root != getattr(self, "a_for", None):
+            self.a_dirty = False                 # the session changed while this analysis ran: discard, analyse again
+            self.run_analysis()
+            return
         self.analysis = an
         self.design_result = None
         self.status("分析完成")
@@ -1077,6 +1155,7 @@ class MainWindow(QMainWindow):
             return
         p = A.params_from_settings(self.cur)
         an = self.analysis
+        self.d_for = an
         self.dworker = Worker(lambda prog: an.design(p))
         self.dworker.done.connect(self._design_done)
         self.dworker.failed.connect(self._design_failed)
@@ -1084,6 +1163,10 @@ class MainWindow(QMainWindow):
 
     def _design_done(self, ds):
         self.dworker = None
+        if self.analysis is not getattr(self, "d_for", None):   # designed for an analysis that has been replaced
+            if self.analysis is not None:
+                self.run_design()
+            return
         self.design_result = ds
         self.designChanged.emit()
         if self.d_dirty:
@@ -1095,8 +1178,20 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "計算失敗", msg)
 
     # ------------------------------------------------------------ export
+    def export_prefix(self):
+        """File-name prefix of the exported filters for the current slot (user-chosen, default std/night/movie)."""
+        names = self.export_cfg.get("names") or {}
+        return safe_name(names.get(self.slot, ""), {"std": "std", "night": "night", "movie": "movie"}[self.slot])
+
+    def set_export_prefix(self, text):
+        names = dict(self.export_cfg.get("names") or {})
+        names[self.slot] = safe_name(text, "")
+        self.export_cfg["names"] = names
+        self.save_cfg()
+        self.stateChanged.emit()
+
     def export_file_names(self):
-        pre = {"std": "std", "night": "night", "movie": "movie"}[self.slot]
+        pre = self.export_prefix()
         names = [f"{pre}_L.wav", f"{pre}_R.wav"]
         ds = getattr(self, "design_result", None)
         if ds is not None and getattr(ds, "hx", None):
@@ -1154,7 +1249,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "還沒有濾波器", "請先完成量測與分析。")
             return
         s = self.cur
-        pre = {"std": "std", "night": "night", "movie": "movie"}[self.slot]
+        if not quiet:
+            name, ok = QInputDialog.getText(self, "儲存濾波器", "檔名（會存成 檔名_L.wav、檔名_R.wav …）：",
+                                            text=self.export_prefix())
+            if not ok:
+                return
+            self.set_export_prefix(name)
+        pre = self.export_prefix()
         outs, info = None, None
         bp = self.pages["bass"]
         hx = getattr(ds, "hx", None) or {}

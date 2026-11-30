@@ -141,6 +141,23 @@ class Session:
         return meas, both, fs
 
 
+def safe_name(text, fallback=""):
+    """A user-typed name made safe as a file / folder name (keeps Chinese, spaces, - and _)."""
+    t = (text or "").strip()
+    for ch in '/\\:*?"<>|\n\r\t':
+        t = t.replace(ch, "_")
+    t = t.lstrip(". ").rstrip(". ")[:80]
+    return t or fallback
+
+
+def unique_dir(parent, name):
+    """parent/name, or parent/name-2, -3 ... if it already exists."""
+    path, i = os.path.join(parent, name), 2
+    while os.path.exists(path):
+        path, i = os.path.join(parent, f"{name}-{i}"), i + 1
+    return path
+
+
 def list_sessions(sess_dir):
     if not os.path.isdir(sess_dir):
         return []
