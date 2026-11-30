@@ -599,6 +599,9 @@ class FilterPage(QWidget):
         self.mimo = ToggleBanner("MIMO 聯合校正（支援喇叭）", "低頻由另一顆喇叭發出支援訊號，一起把每個量測點修平（Dirac ART 式）；頻率上限與模式在「進階設定」")
         self.mimo.toggled.connect(lambda v: win.update_setting("mimo", v))
         c.v.addWidget(self.mimo)
+        self.modal = ToggleBanner("模態等化（縮短低頻餘音）", "自動找出房間模態，把它們的餘音縮短到接近中頻的正常餘音；目標時間與頻率上限在「進階設定」")
+        self.modal.toggled.connect(lambda v: win.update_setting("modal", v))
+        c.v.addWidget(self.modal)
         self.keep_bass = ToggleBanner("保留低頻能量", "300 Hz 以下削峰與補谷互相抵銷，低音整體音量不變（關閉＝低頻對齊目標曲線）")
         self.keep_bass.toggled.connect(lambda v: win.update_setting("keep_bass", v))
         c.v.addWidget(self.keep_bass)
@@ -645,6 +648,7 @@ class FilterPage(QWidget):
         self.cut.set(s["max_cut"])
         self.mimo.set_on(bool(s["mimo"]))
         self.keep_bass.set_on(bool(s.get("keep_bass", False)))
+        self.modal.set_on(bool(s.get("modal", False)))
         fs = int(s["out_fs"])
         if s["phase"] == "linear":
             self.info.setText(f"線性相位的延遲 = 長度 ÷ 2 ÷ 取樣率；{int(s['taps'])} taps、{fs / 1000:g} kHz 時約 "

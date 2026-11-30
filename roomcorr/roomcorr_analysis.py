@@ -6,6 +6,7 @@ from scipy import signal
 from scipy.fft import rfft, rfftfreq
 
 import roomcorr as R
+import roomcorr_modal as MO
 
 TINY = 1e-12
 
@@ -31,7 +32,7 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      phase="mixed", taps=16384, out_fs=48000, smooth=1 / 6, max_boost=6.0, max_cut=15.0,
                      mimo=False, decay=False, limit_boost=True, delay_ms=30.0, phase_fmax=400.0, dip=10.0,
                      pre_ms=30.0, align=False, headroom=1.0, keep_bass=False, mimo_fmax=150.0, mimo_support=1.0,
-                     mimo_mode="space")
+                     mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0)
 SLOT_DEFAULTS = {"std": {}, "night": dict(preset="自訂", bass=-3.0, knee=100.0, tilt=-1.0),
                  "movie": dict(preset="低頻增強")}
 
@@ -66,7 +67,9 @@ def params_from_settings(s):
                        smooth_oct=float(s["smooth"]), decay_control=bool(s["decay"]), mimo=bool(s["mimo"]),
                        keep_bass=bool(s.get("keep_bass", False)), mimo_fmax=float(s.get("mimo_fmax", 150.0)),
                        mimo_support=float(s.get("mimo_support", 1.0)),
-                       mimo_phase=1.0 if s.get("mimo_mode", "space") == "decay" else 0.0)
+                       mimo_phase=1.0 if s.get("mimo_mode", "space") == "decay" else 0.0,
+                       modal=bool(s.get("modal", False)), modal_t60=float(s.get("modal_t60", 0.0)),
+                       modal_fmax=float(s.get("modal_fmax", 200.0)))
 
 
 def rt60(ir, fs):
@@ -108,6 +111,9 @@ class Analysis:
             d["pos"] = pos
             self.data[ch] = d
         self.common = float(np.mean([self.data[c]["ref"] for c in "LR"]))
+        if progress:
+            progress("偵測房間模態…")
+        self._detect_modes()
         self.w = R.smooth_width(self.f)
         self.ix = np.unique(np.geomspace(2, len(self.f) - 1, 1200).astype(int))
         self._center()
@@ -138,6 +144,31 @@ class Analysis:
 
     def sm(self, H):
         return 10 * np.log10(R.oct_smooth(np.abs(H) ** 2, self.w) + TINY)
+
+    # ---- room modes (shared by every speaker; used by modal EQ and the report)
+    def _detect_modes(self, fmax=200.0):
+        irs = {f"{c}{p}": np.asarray(self.meas[c][p], float) for c in "LR" for p in sorted(self.meas[c])}
+        try:
+            self.modes = MO.detect_modes(irs, self.fs, fmax=fmax)        # shared by both speakers: the report
+            self.mid_t60 = MO.mid_decay(irs, self.fs)
+            # per speaker (seen at half of its own positions): what that speaker's modal EQ may use.  Every section
+            # is verified against the measurements in plan(), so a looser detection here is safe.
+            self.modes_ch = {c: MO.detect_modes({k: v for k, v in irs.items() if k.startswith(c)}, self.fs, fmax=fmax,
+                                                min_count=1) for c in "LR"}
+        except Exception as e:  # noqa: BLE001  (never let mode detection break the analysis)
+            print("mode detection failed:", e)
+            self.modes, self.mid_t60, self.modes_ch = [], float("nan"), {"L": [], "R": []}
+
+    def modal_sections(self, p, ch):
+        """Modal EQ sections for one speaker under parameters p: (sections, used, target_t60)."""
+        tgt = float(getattr(p, "modal_t60", 0.0) or 0.0)
+        if tgt <= 0:
+            tgt = float(np.clip(self.mid_t60 if np.isfinite(self.mid_t60) else 0.3, 0.2, 0.5))
+        fmax = float(getattr(p, "modal_fmax", 200.0))
+        modes = [m for m in self.modes_ch.get(ch, []) if p.fmin * 0.8 <= m["f"] <= fmax]
+        irs = {f"{ch}{q}": np.asarray(self.meas[ch][q], float) for q in sorted(self.meas[ch])}
+        secs, used = MO.plan(modes, self.fs, ch, tgt, irs=irs)
+        return secs, used, tgt
 
     # ---- static report (independent of target)
     def _report(self):
@@ -185,6 +216,11 @@ class Analysis:
                            ("500 Hz", rt60_band(ir, fs, 500)), ("2 kHz", rt60_band(ir, fs, 2000))):
                 parts.append(f"{lab} {v:.2f} s" if v else f"{lab} 無法估計")
             out.append("殘響時間 RT60（粗估）：" + "；".join(parts))
+        if self.modes:
+            out.append("房間模態（各量測共同的低頻共振，T60＝該頻率的餘音時間）："
+                       + "、".join(f"{m['f']:.1f} Hz（{m['t60']:.2f} s）"
+                                  for m in sorted(sorted(self.modes, key=lambda m: -m["t60"])[:10], key=lambda m: m["f"]))
+                       + (f"；中頻 250 Hz–1 kHz 的正常餘音約 {self.mid_t60:.2f} s" if np.isfinite(self.mid_t60) else ""))
             if "HB" in self.center:
                 c = self.center
                 band = (f >= 30) & (f <= 5000)
@@ -343,8 +379,27 @@ class Analysis:
     def design(self, p):
         fs, f, nfft = self.fs, self.f, self.nfft
         hs, info, Ft, hx, Fx = {}, {}, {}, {}, {}
+        modal_used = {}
         for ch in "LR":
-            hs[ch], info[ch] = R.design_filter(f, self.data[ch], fs, nfft, p, self.common)
+            d = self.data[ch]
+            secs = []
+            if getattr(p, "modal", False) and self.modes_ch.get(ch):
+                secs, used, tgt = self.modal_sections(p, ch)
+                if secs:
+                    modal_used[ch] = dict(modes=used, target=tgt)
+            if secs:
+                # design the magnitude / phase correction on the response *after* modal EQ, so the two do not
+                # both cut the same peak; the final filter is the cascade of both
+                Mf = MO.response(secs, f, fs)
+                d2 = R.prep(f, d["Hs"] * Mf[None, :], self.base)
+                d2["pos"] = d["pos"]
+                h, info[ch] = R.design_filter(f, d2, fs, nfft, p, self.common)
+                h = np.fft.irfft(rfft(h, nfft) * Mf, nfft)[:p.taps]
+                k = p.taps // 5
+                h[-k:] *= 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
+                hs[ch] = h
+            else:
+                hs[ch], info[ch] = R.design_filter(f, d, fs, nfft, p, self.common)
         mimo_used = False
         if getattr(p, "mimo", False):
             hs, hx, mimo_used = self._mimo(p, hs, info)
@@ -401,7 +456,30 @@ class Analysis:
         mimo_stats = self._mimo_stats(p, Ft, Fx) if mimo_used else None
         return SimpleNamespace(h={c: hs[c] * scale for c in "LR"}, hx={k: v * scale for k, v in hx.items()},
                                scale=scale, shift=shift, per=per, comb=comb, tgt_rel=tgt_rel, params=p, Ft=Ft, Fx=Fx,
-                               mimo_used=mimo_used, mimo_stats=mimo_stats, info=info)
+                               mimo_used=mimo_used, mimo_stats=mimo_stats, info=info, modal_used=modal_used,
+                               decay=self._decay_stats(hs, hx) if modal_used else None)
+
+    def _decay_stats(self, hs, hx):
+        """Predicted low-frequency ringing at the centre position, before and after the filters:
+        {ch: (median_ms_before, median_ms_after, worst_before, worst_after)}."""
+        from scipy.signal import fftconvolve
+        import roomcorr_tf as T
+        c = self.center
+        if not c:
+            return None
+        out = {}
+        for ch in "LR":
+            oth = "R" if ch == "L" else "L"
+            ir = np.asarray(self.meas[ch][c["pos"]], float)
+            y = fftconvolve(ir, hs[ch])
+            if (ch + oth) in hx and c["pos"] in self.meas[oth]:
+                x = fftconvolve(np.asarray(self.meas[oth][c["pos"]], float), hx[ch + oth])
+                n = max(len(y), len(x))
+                y = np.pad(y, (0, n - len(y))) + np.pad(x, (0, n - len(x)))
+            b, bw = T.modal_decay(ir, self.fs)
+            a, aw = T.modal_decay(y, self.fs)
+            out[ch] = (b, a, bw, aw)
+        return out
 
     def _mimo_stats(self, p, Ft, Fx):
         """Spread across positions (dB) in the MIMO band and predicted modal decay at the centre: SISO-only part vs
@@ -450,6 +528,24 @@ class Analysis:
             if all(sp):
                 txt += f"；位置間差異 左 {sp[0][0]:.1f} → {sp[0][1]:.1f} dB、右 {sp[1][0]:.1f} → {sp[1][1]:.1f} dB（只用自己的濾波器 → 加上支援）"
             out.append(txt)
+        mu = getattr(ds, "modal_used", None) or {}
+        if mu:
+            parts = []
+            for ch, nm in (("L", "左"), ("R", "右")):
+                if ch in mu:
+                    parts.append(f"{nm}：" + "、".join(f"{f0:.1f} Hz {t0:.2f}→{t1:.2f} s" for f0, t0, t1 in mu[ch]["modes"]))
+            txt = "模態等化（目標餘音 " + f"{list(mu.values())[0]['target']:.2f} s）：" + "；".join(parts)
+            dc = getattr(ds, "decay", None)
+            if dc:
+                txt += "；預測中央位置 30–250 Hz 餘音（降 20 dB）" + "、".join(
+                    f"{nm} {dc[ch][0]:.0f}→{dc[ch][1]:.0f} ms（最長 {dc[ch][2]:.0f}→{dc[ch][3]:.0f}）"
+                    for ch, nm in (("L", "左"), ("R", "右")) if ch in dc)
+            out.append(txt)
+            if getattr(ds, "mimo_used", False) and getattr(p, "mimo_phase", 0.0) < 0.5:
+                out.append("提示：MIMO「空間一致」會為了讓各位置音量一致而讓支援喇叭也激發模態，抵銷部分模態等化的餘音改善；"
+                           "若以縮短餘音為主，可只開模態等化，或把 MIMO 改成「餘音控制」。")
+        elif getattr(p, "modal", False):
+            out.append("模態等化：沒有找到明顯比正常餘音長的房間模態，未加入。")
         out.append(f"濾波器整體增益 {20 * np.log10(ds.scale):.1f} dB；延遲約 {lat:.0f} ms"
                    + ("；已啟用 MIMO 聯合校正" if getattr(ds, "mimo_used", False) else "")
                    + (f"；時間對齊：延遲{'左' if ds.shift['L'] else '右'}聲道 "
@@ -507,7 +603,8 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     align = bool(an.center and abs(an.center["dT"]) / an.fs * 1000 > 0.15)
     boost = float(np.interp(conservative, [0, 1], [8, 4]))
     s.update(fmin=fmin, fmax=fmax, max_boost=round(boost, 1), limit_boost=True, dip=10.0, phase="mixed",
-             phase_fmax=400.0, decay=True, mimo=bool(settings.get("mimo", False)), align=align, bass=0.0, tilt=0.0,
+             phase_fmax=400.0, decay=True, mimo=bool(settings.get("mimo", False)), modal=bool(settings.get("modal", False)),
+             align=align, bass=0.0, tilt=0.0,
              knee=100.0)
     if s.get("preset") in ("平坦", "自訂") and not s.get("points"):
         s["preset"], s["points"] = "自訂", [list(p) for p in AUTO_TARGET]

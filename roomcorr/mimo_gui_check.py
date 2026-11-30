@@ -99,10 +99,20 @@ def main():
     model = FO.Model(an, ds.h, ds.tgt_rel, fs, fmax=5000.0, hx=ds.hx)
     met = model.metrics([], 16384)
     print(f"FIR-tool model: rms_lo_L {met['rms_lo_L']:.1f} dB, decay median {met['decay_med']:.0f} ms, C50 {met['c50']:.1f} dB")
-    # advanced dialog builds with the new MIMO controls
+    # advanced dialog builds with the new MIMO and modal-EQ controls
     dlg = RA.AdvancedDialog(w)
-    assert dlg.mimo_mode.count() == 2
+    assert dlg.mimo_mode.count() == 2 and dlg.modal_t60.value() == 0.0
     dlg.deleteLater()
+    # modal EQ on top of MIMO (filter page toggle), fixed 0.3 s target
+    w.update_many(dict(modal=True, modal_t60=0.3))
+    wait_for(app, lambda: w.dworker is None and w.design_result is not None and w.design_result.params.modal,
+             what="modal design")
+    ds = w.design_result
+    assert w.pages["filter"].modal.isEnabled()
+    mt = [l for l in an.design_text(ds) if l.startswith("模態等化")]
+    print("modal EQ:", mt[0][:160] if mt else "(none)")
+    assert ds.mimo_used and set(ds.hx) == {"LR", "RL"}
+    print("analysis report:", [l for l in an.report if l.startswith("房間模態")][0][:160])
     if a.shots:
         os.makedirs(a.shots, exist_ok=True)
         for page in ("filter", "analysis"):

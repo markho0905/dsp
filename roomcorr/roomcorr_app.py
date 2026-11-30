@@ -297,6 +297,11 @@ class AdvancedDialog(QDialog):
         f.addRow("MIMO 支援喇叭頻率上限", self.mimo_fmax)
         f.addRow("MIMO 支援強度", self.mimo_sup)
         f.addRow("MIMO 模式", self.mimo_mode)
+        self.modal_t60 = dsp(0, 1.0, s.get("modal_t60", 0.0), " s", 0.05)
+        self.modal_t60.setDecimals(2)
+        self.modal_fmax = dsp(60, 300, s.get("modal_fmax", 200.0), " Hz", 10)
+        f.addRow("模態等化目標餘音（0＝自動，跟中頻一樣）", self.modal_t60)
+        f.addRow("模態等化頻率上限", self.modal_fmax)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
         f.addRow(ok)
@@ -305,7 +310,8 @@ class AdvancedDialog(QDialog):
         self.win.update_many(dict(delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
                                   pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked(),
                                   mimo_fmax=self.mimo_fmax.value(), mimo_support=self.mimo_sup.value() / 100.0,
-                                  mimo_mode=self.mimo_mode.currentData()))
+                                  mimo_mode=self.mimo_mode.currentData(), modal_t60=self.modal_t60.value(),
+                                  modal_fmax=self.modal_fmax.value()))
         super().accept()
 
 
