@@ -102,7 +102,20 @@ def main():
     # advanced dialog builds with the new MIMO and modal-EQ controls
     dlg = RA.AdvancedDialog(w)
     assert dlg.mimo_mode.count() == 2 and dlg.modal_t60.value() == 0.0
+    assert not any(b.isChecked() for b in (dlg.g_pre, dlg.g_bass, dlg.g_slope_on, dlg.g_soft, dlg.g_conf)), "guards default off"
     dlg.deleteLater()
+    # all protection options on, then back off (the original behaviour must come back exactly)
+    h_before = {c: w.design_result.h[c].copy() for c in "LR"}
+    w.update_many(dict(guard_pre=True, guard_bass=True, guard_slope_on=True, guard_soft=True, guard_confidence=True))
+    wait_for(app, lambda: w.dworker is None and w.design_result is not None and w.design_result.params.guard_pre,
+             what="guard design")
+    gl = [l for l in an.design_text(w.design_result) if l.startswith("保護機制")]
+    print("guards:", gl[0][:150] if gl else "(none)")
+    assert gl
+    w.update_many(dict(guard_pre=False, guard_bass=False, guard_slope_on=False, guard_soft=False, guard_confidence=False))
+    wait_for(app, lambda: w.dworker is None and w.design_result is not None and not w.design_result.params.guard_pre,
+             what="guards off again")
+    assert all(np.array_equal(h_before[c], w.design_result.h[c]) for c in "LR"), "guards off must restore the filters"
     # modal EQ on top of MIMO (filter page toggle), fixed 0.3 s target
     w.update_many(dict(modal=True, modal_t60=0.3))
     wait_for(app, lambda: w.dworker is None and w.design_result is not None and w.design_result.params.modal,

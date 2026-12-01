@@ -32,7 +32,9 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      phase="mixed", taps=16384, out_fs=48000, smooth=1 / 6, max_boost=6.0, max_cut=15.0,
                      mimo=False, decay=False, limit_boost=True, delay_ms=30.0, phase_fmax=400.0, dip=10.0,
                      pre_ms=30.0, align=False, headroom=1.0, keep_bass=False, mimo_fmax=150.0, mimo_support=1.0,
-                     mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0)
+                     mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0,
+                     guard_pre=False, guard_pre_db=-30.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
+                     guard_slope=24.0, guard_soft=False, guard_confidence=False)
 SLOT_DEFAULTS = {"std": {}, "night": dict(preset="自訂", bass=-3.0, knee=100.0, tilt=-1.0),
                  "movie": dict(preset="低頻增強")}
 
@@ -69,7 +71,12 @@ def params_from_settings(s):
                        mimo_support=float(s.get("mimo_support", 1.0)),
                        mimo_phase=1.0 if s.get("mimo_mode", "space") == "decay" else 0.0,
                        modal=bool(s.get("modal", False)), modal_t60=float(s.get("modal_t60", 0.0)),
-                       modal_fmax=float(s.get("modal_fmax", 200.0)))
+                       modal_fmax=float(s.get("modal_fmax", 200.0)),
+                       guard_pre=bool(s.get("guard_pre", False)), guard_pre_db=float(s.get("guard_pre_db", -30.0)),
+                       guard_bass=bool(s.get("guard_bass", False)), guard_bass_hz=float(s.get("guard_bass_hz", 0.0)),
+                       guard_slope_on=bool(s.get("guard_slope_on", False)), guard_slope=float(s.get("guard_slope", 24.0)),
+                       guard_soft=bool(s.get("guard_soft", False)),
+                       guard_confidence=bool(s.get("guard_confidence", False)))
 
 
 def rt60(ir, fs):
@@ -528,6 +535,29 @@ class Analysis:
             if all(sp):
                 txt += f"；位置間差異 左 {sp[0][0]:.1f} → {sp[0][1]:.1f} dB、右 {sp[1][0]:.1f} → {sp[1][1]:.1f} dB（只用自己的濾波器 → 加上支援）"
             out.append(txt)
+        gtxt = []
+        for ch, nm in (("L", "左"), ("R", "右")):
+            gd = (ds.info.get(ch) or {}).get("guard") or {}
+            if not gd:
+                continue
+            parts = []
+            if "pre_scale" in gd:
+                wb = gd.get("pre_band")
+                band = f"，最嚴重在 {wb:g} Hz 頻段" if wb else ""
+                if gd["pre_scale"] < 1.0:
+                    parts.append(f"可聽預振鈴 {gd['pre_before']:.0f}→{gd['pre_after']:.0f} dB（相位修正縮小到 {gd['pre_scale'] * 100:.0f}%{band}）")
+                else:
+                    parts.append(f"可聽預振鈴 {gd['pre_before']:.0f} dB（在上限內{band}）")
+            if gd.get("bass_hz", 0) > 0:
+                parts.append(f"{gd['bass_hz']:.0f} Hz 以下只削不補")
+            if gd.get("boost_before", 0) - gd.get("boost_after", 0) > 0.3:
+                parts.append(f"最大提升 {gd['boost_before']:.1f}→{gd['boost_after']:.1f} dB")
+            if gd.get("conf_used") and gd.get("conf_low", 0) > 0.01:
+                parts.append(f"{gd['conf_low'] * 100:.0f}% 的頻段因各位置不一致而減少修正")
+            if parts:
+                gtxt.append(f"{nm}：" + "、".join(parts))
+        if gtxt:
+            out.append("保護機制：" + "；".join(gtxt))
         mu = getattr(ds, "modal_used", None) or {}
         if mu:
             parts = []

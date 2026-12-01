@@ -306,6 +306,28 @@ class AdvancedDialog(QDialog):
         self.modal_fmax = dsp(60, 300, s.get("modal_fmax", 200.0), " Hz", 10)
         f.addRow("模態等化目標餘音（0＝自動，跟中頻一樣）", self.modal_t60)
         f.addRow("模態等化頻率上限", self.modal_fmax)
+        self.g_pre = QCheckBox("混合相位預振鈴上限：可聽的預振鈴超過時縮小相位修正（依頻段的遮蔽時間判斷）")
+        self.g_pre.setChecked(bool(s.get("guard_pre", False)))
+        self.g_pre_db = dsp(-60, -10, s.get("guard_pre_db", -30.0), " dB", 1)
+        self.g_bass = QCheckBox("低頻只削不補（在喇叭本身的低頻極限以下）")
+        self.g_bass.setChecked(bool(s.get("guard_bass", False)))
+        self.g_bass_hz = dsp(0, 100, s.get("guard_bass_hz", 0.0), " Hz", 5)
+        self.g_slope_on = QCheckBox("限制提升的斜率（去掉很窄的提升）")
+        self.g_slope_on.setChecked(bool(s.get("guard_slope_on", False)))
+        self.g_slope = dsp(6, 96, s.get("guard_slope", 24.0), " dB/oct", 6)
+        self.g_soft = QCheckBox("軟限幅（接近最大提升／衰減時平順收斂）")
+        self.g_soft.setChecked(bool(s.get("guard_soft", False)))
+        self.g_conf = QCheckBox("各位置不一致的頻段減少修正")
+        self.g_conf.setChecked(bool(s.get("guard_confidence", False)))
+        f.addRow("── 保護機制（選用，預設關閉）──", QLabel(""))
+        f.addRow("", self.g_pre)
+        f.addRow("　預振鈴上限（建議 −30）", self.g_pre_db)
+        f.addRow("", self.g_bass)
+        f.addRow("　只削不補的頻率（0＝自動偵測）", self.g_bass_hz)
+        f.addRow("", self.g_slope_on)
+        f.addRow("　提升的斜率上限", self.g_slope)
+        f.addRow("", self.g_soft)
+        f.addRow("", self.g_conf)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
         f.addRow(ok)
@@ -315,7 +337,11 @@ class AdvancedDialog(QDialog):
                                   pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked(),
                                   mimo_fmax=self.mimo_fmax.value(), mimo_support=self.mimo_sup.value() / 100.0,
                                   mimo_mode=self.mimo_mode.currentData(), modal_t60=self.modal_t60.value(),
-                                  modal_fmax=self.modal_fmax.value()))
+                                  modal_fmax=self.modal_fmax.value(), guard_pre=self.g_pre.isChecked(),
+                                  guard_pre_db=self.g_pre_db.value(), guard_bass=self.g_bass.isChecked(),
+                                  guard_bass_hz=self.g_bass_hz.value(), guard_slope_on=self.g_slope_on.isChecked(),
+                                  guard_slope=self.g_slope.value(), guard_soft=self.g_soft.isChecked(),
+                                  guard_confidence=self.g_conf.isChecked()))
         super().accept()
 
 
