@@ -288,13 +288,53 @@ class AdvancedDialog(QDialog):
         f.addRow("預振鈴上限（需小於延遲）", self.pre)
         f.addRow("預留餘量", self.head)
         f.addRow("", self.align)
+        # ---- added features (defaults keep the original behaviour)
+        sep = QLabel("── 新增功能（預設關閉＝原本的演算法）──")
+        sep.setStyleSheet(f"color:{MUTED};")
+        f.addRow(sep)
+        self.strength = QComboBox()
+        for k in ("原本", "輕", "中", "強"):
+            self.strength.addItem(k)
+        self.strength.setCurrentText(s.get("strength", "原本"))
+        self.strength.setToolTip("DRC 式校正強度：同時設定幅度視窗、相位視窗與後振鈴截斷。\n"
+                                 "輕＝較短視窗、只修直達聲附近；強＝較長視窗、修到更多房間殘響。下面個別勾選的項目優先。")
+        f.addRow("校正強度", self.strength)
+        self.epw = QCheckBox("相位修正改用較短視窗（只修直達聲與早期反射的相位）")
+        self.epw.setChecked(bool(s.get("ep_window", False)))
+        self.epc = dsp(1, 30, s.get("ep_cycles", 4.0), " 週期", 0.5)
+        self.ept = dsp(5, 500, s.get("ep_tmax_ms", 30.0), " ms", 5)
+        f.addRow("", self.epw)
+        f.addRow("　相位視窗長度", self.epc)
+        f.addRow("　相位視窗上限", self.ept)
+        self.fdt = QCheckBox("頻率相依截斷（低頻長、高頻短；DRC 的 ISPE／RT）")
+        self.fdt.setChecked(bool(s.get("fd_trunc", False)))
+        self.fdpre = dsp(0.5, 50, s.get("fd_pre_cycles", 6.0), " 週期", 0.5)
+        self.fdpost = dsp(2, 200, s.get("fd_post_cycles", 15.0), " 週期", 1)
+        f.addRow("", self.fdt)
+        f.addRow("　預振鈴保留", self.fdpre)
+        f.addRow("　後振鈴保留", self.fdpost)
+        self.knee = dsp(0, 6, s.get("soft_knee", 0.0), " dB", 0.5)
+        f.addRow("軟性增益上限轉折（0＝關，硬切）", self.knee)
+        self.hmode = QComboBox()
+        self.hmode.addItem("原本（以最高峰值計算）", "原本")
+        self.hmode.addItem("建議（ERB 平滑第 95 百分位 + 1 dB）", "建議")
+        self.hmode.setCurrentIndex(max(self.hmode.findData(s.get("headroom_mode", "原本")), 0))
+        f.addRow("預留餘量的計算方式", self.hmode)
+        self.fixrs = QCheckBox("重採樣保持濾波器增益（修正升頻 +6 dB 並保留舊 Nyquist 以上頻段）")
+        self.fixrs.setChecked(bool(s.get("fix_resample", False)))
+        f.addRow("", self.fixrs)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
         f.addRow(ok)
 
     def accept(self):
         self.win.update_many(dict(delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
-                                  pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked()))
+                                  pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked(),
+                                  strength=self.strength.currentText(), ep_window=self.epw.isChecked(),
+                                  ep_cycles=self.epc.value(), ep_tmax_ms=self.ept.value(), fd_trunc=self.fdt.isChecked(),
+                                  fd_pre_cycles=self.fdpre.value(), fd_post_cycles=self.fdpost.value(),
+                                  soft_knee=self.knee.value(), headroom_mode=self.hmode.currentData(),
+                                  fix_resample=self.fixrs.isChecked()))
         super().accept()
 
 
@@ -617,8 +657,12 @@ class MainWindow(QMainWindow):
         self.schedule_design()
 
     def update_many(self, d):
+        rs = "fix_resample" in d and bool(d["fix_resample"]) != bool(self.cur.get("fix_resample", False))
         self.cur.update(d)
         self.save_cfg()
+        if rs:                                  # added: saved profiles are resampled on load, reload them
+            self.reload_profiles()
+            self.apply_selection()
         self.settingsChanged.emit()
         self.schedule_design()
 
@@ -722,7 +766,8 @@ class MainWindow(QMainWindow):
             self.apply_selection()
             return
         fs = self.audio_rate()
-        hl, hr = (self._resample(np.asarray(ds.h[c], float), an.fs, fs) for c in "LR")
+        fx = bool(self.cur.get("fix_resample", False))
+        hl, hr = (self._resample(np.asarray(ds.h[c], float), an.fs, fs, fx) for c in "LR")
         self.preview_prof = None if bypass else Profile("預覽", hl, hr, fs)
         self.preview_bypass = bypass
         if not self.engine.running and not self.measuring:
@@ -809,7 +854,7 @@ class MainWindow(QMainWindow):
             p = self.slot_folder(sid)
             if os.path.isdir(p):
                 try:
-                    self.profiles[sid] = Profile.from_folder(p, fs)
+                    self.profiles[sid] = Profile.from_folder(p, fs, bool(self.settings[sid].get("fix_resample", False)))
                 except Exception as e:  # noqa: BLE001
                     print("skip profile", name, e)
 
@@ -1065,9 +1110,11 @@ class MainWindow(QMainWindow):
         return names
 
     @staticmethod
-    def _resample(h, fs_from, fs_to):
+    def _resample(h, fs_from, fs_to, fix=False):
         if fs_from == fs_to:
             return h
+        if fix:                                 # added: gain-preserving FIR resampling (see roomcorr.resample_fir)
+            return R.resample_fir(h, fs_from, fs_to)
         g = gcd(int(fs_from), int(fs_to))
         return signal.resample_poly(h, int(fs_to) // g, int(fs_from) // g)
 
@@ -1139,7 +1186,8 @@ class MainWindow(QMainWindow):
         try:
             os.makedirs(folder, exist_ok=True)
             for n, h in files.items():
-                wavfile.write(os.path.join(folder, n), out_fs, self._resample(np.asarray(h, float), an.fs, out_fs).astype(np.float32))
+                wavfile.write(os.path.join(folder, n), out_fs, self._resample(np.asarray(h, float), an.fs, out_fs,
+                                                                             bool(s.get("fix_resample", False))).astype(np.float32))
             sf = self.slot_folder()
             if outs:
                 D.save_multi_profile(sf, an.fs, outs)

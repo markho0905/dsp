@@ -73,3 +73,18 @@
 - B 鍵在注音輸入法下的實機驗證：離線測試通過，實機因螢幕休眠尚未親眼確認（最後一次重建 01:50 左右）。
 - 3D 瀑布圖在實機的大小／流暢度；一鍵最佳化的結果只在離線預測驗證，尚未用 REW 重新量測。
 - 低音砲功能沒有真實資料可測。
+
+## 新增功能（2026-12-01，參考 DRC-FIR／DRCDesigner；全部預設關閉＝原演算法逐位元相同）
+在「濾波器 → 進階設定…」下方「新增功能」區塊，設定存在各模式的 slot settings：
+- **校正強度** `strength`（原本／輕／中／強）：DRC minimal/soft/normal/strong 概念。同時設定幅度視窗（Analysis.data_for(cycles,tmax)，有快取）、
+  相位視窗、後振鈴截斷（STRENGTHS 表）。個別勾選的相位視窗／頻率相依截斷優先。
+- **相位修正改用較短視窗** `ep_window/ep_cycles/ep_tmax_ms`：excess_phase 改用短視窗的 Hv/coh（DRC 的 EP 視窗），幅度仍用原視窗。
+- **頻率相依截斷** `fd_trunc/fd_pre_cycles/fd_post_cycles`：roomcorr.fd_truncate，DRC 的 ISPE（預振鈴）／RT（後振鈴）；
+  以 fdw 相同手法（多視窗頻譜依頻率內插）。混合相位的預振鈴上限＝min(30 ms, 延遲)。
+- **軟性增益上限** `soft_knee`（dB，0＝硬切）：roomcorr.soft_limit，DRC PLStart 式指數軟膝。
+- **預留餘量計算方式** `headroom_mode`（原本＝原始峰值／建議＝ERB 平滑正增益第 95 百分位 +1 dB，DRCDesigner 式）。
+  ds.risk 永遠計算（不影響濾波器）：ERB 濾波器增益曲線、需要／建議衰減、sum|h| 最壞情況；濾波器頁「削波風險」檢視、分析報告文字。
+- **重採樣保持濾波器增益** `fix_resample`：roomcorr.resample_fir。原本 resample_poly 處理濾波器在 48→96 kHz 會 +6.0 dB、
+  24 kHz 以上被切掉（44.1→48 +0.74 dB）。用於匯出、預覽與 Profile.from_folder（切換時自動重載設定檔）。建議開啟。
+- 合成房間離線比較（4 點、混合相位）：短相位視窗讓 >2 ms 的預振鈴 100–400 Hz −29.5→−32.3 dB、1–4 kHz −51.5→−59.3 dB；
+  線性相位加頻率相依截斷 1–4 kHz 預振鈴 −40.7→−50.6 dB，但低頻 RMS 誤差 0.71→0.90 dB（截斷的代價）。

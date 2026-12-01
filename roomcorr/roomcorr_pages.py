@@ -607,11 +607,19 @@ class FilterPage(QWidget):
         c.v.addLayout(br)
         root.addWidget(c, 0)
         c = Card("預覽：校正後頻率響應（平均）")
+        self.view = Segmented([("校正後響應", "resp"), ("削波風險（濾波器增益）", "risk")], "resp")   # added view
+        self.view.changed.connect(lambda v: self.plot())
+        c.v.addWidget(self.view)
         self.curve = CurveWidget()
         self.curve.editable = False
         self.curve.set_range(-20, 15, 5)
         self.curve.setMaximumHeight(420)
         c.v.addWidget(self.curve, 1)
+        self.risk_info = QLabel("")
+        self.risk_info.setWordWrap(True)
+        self.risk_info.setStyleSheet(f"color:{MUTED};")
+        self.risk_info.hide()
+        c.v.addWidget(self.risk_info)
         root.addWidget(c, 1)
         win.settingsChanged.connect(self.sync)
         win.stateChanged.connect(self.sync)
@@ -645,6 +653,19 @@ class FilterPage(QWidget):
             self.curve.set_series([])
             return
         ix, fx = an.ix, an.f[an.ix]
+        rk = getattr(ds, "risk", None)
+        if self.view.value() == "risk" and rk:
+            self.curve.set_range(-30, 15, 5)
+            self.curve.set_series([("L 濾波器增益（ERB）", BRIGHT, fx, rk["curve"]["L"][ix], 2.2, False),
+                                   ("R 濾波器增益（ERB）", COBALT, fx, rk["curve"]["R"][ix], 2.2, False),
+                                   ("0 dBFS", ORANGE, fx, np.zeros(len(ix)), 1.4, True)])
+            self.risk_info.setText(f"高於 0 dB 的頻段，滿刻度訊號可能削波。未衰減前：需要 {rk['unscaled_required']:.1f} dB、"
+                                   f"建議 {rk['unscaled_recommended']:.1f} dB；任意訊號最壞情況 "
+                                   f"{max(rk['l1_db'].values()):+.1f} dB（目前餘量模式：{ds.params.headroom_mode}）。")
+            self.risk_info.show()
+            return
+        self.risk_info.hide()
+        self.curve.set_range(-20, 15, 5)
         self.curve.set_series([("L 校正後", BRIGHT, fx, ds.per["L"]["after"][ix], 2.2, False),
                                ("R 校正後", COBALT, fx, ds.per["R"]["after"][ix], 2.2, False),
                                ("目標", "#6B778F", fx, ds.tgt_rel[ix], 1.6, True)])
