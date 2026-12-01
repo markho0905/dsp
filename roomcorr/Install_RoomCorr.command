@@ -45,6 +45,14 @@ cp -R dist/RoomCorr.app /Applications/
 xattr -dr com.apple.quarantine /Applications/RoomCorr.app 2>/dev/null || true
 set +e
 
+# Desktop shortcut: ~/Desktop/RoomCorr.app -> /Applications/RoomCorr.app (never replaces a real file or folder)
+LINK="$HOME/Desktop/RoomCorr.app"
+if [ -L "$LINK" ] || [ ! -e "$LINK" ]; then
+  ln -sfn /Applications/RoomCorr.app "$LINK" && echo "Desktop shortcut: $LINK"
+else
+  echo "Note: $LINK already exists and is not a shortcut; left it alone."
+fi
+
 if ! (command -v brew >/dev/null 2>&1 && brew list --cask blackhole-2ch >/dev/null 2>&1) && \
    ! ls /Library/Audio/Plug-Ins/HAL 2>/dev/null | grep -qi blackhole; then
   echo
