@@ -118,6 +118,105 @@ def nfft_for(taps):
     return 1 << int(np.ceil(np.log2(max(131072, 8 * taps))))
 
 
+def erb_smooth(f, p):
+    """Smooth a power spectrum (linear-frequency rfft bins) with one ERB-wide moving average per frequency."""
+    erb = 24.7 * (4.37 * np.maximum(f, 1.0) / 1000.0 + 1.0)
+    fl = np.maximum(f - erb / 2, 1.0)
+    width = np.clip(np.log2((f + erb / 2) / fl), 1 / 48, 2.0)
+    return oct_smooth(p, width)
+
+
+def soft_limit(x, lo, hi, knee):
+    """Like np.clip(x, -lo, hi) but with a smooth (exponential) knee of `knee` dB below each limit
+    (DRC PLStart-style peak limiting).  Values farther than `knee` from a limit are unchanged."""
+    x = np.asarray(x, float)
+    hi = np.broadcast_to(np.asarray(hi, float), x.shape)
+    lo = np.broadcast_to(np.asarray(lo, float), x.shape)
+    kh = np.maximum(np.minimum(knee, hi), 1e-6)
+    kl = np.maximum(np.minimum(knee, lo), 1e-6)
+    y = x.copy()
+    th = hi - kh
+    m = x > th
+    y[m] = hi[m] - kh[m] * np.exp(-(x[m] - th[m]) / kh[m])
+    tl = -lo + kl
+    m = x < tl
+    y[m] = -lo[m] + kl[m] * np.exp((x[m] - tl[m]) / kl[m])
+    return y
+
+
+def fd_truncate(h, peak, fs, nfft, pre_cycles=None, post_cycles=None, pre_ms=(1.0, 30.0), post_ms=(2.0, 1000.0),
+                nwin=16, fmin=15.0):
+    """DRC-style frequency-dependent truncation of a filter (ISPE pre-echo / RT ringing truncation).
+
+    Around the main peak, each frequency keeps only about `pre_cycles` periods before and `post_cycles`
+    periods after it (clamped to the given millisecond ranges).  Implemented like fdw_spectrum: a bank of
+    windows of decreasing length whose spectra are interpolated per frequency.  None = no truncation on that side."""
+    if pre_cycles is None and post_cycles is None:
+        return h
+    n = len(h)
+    f = rfftfreq(nfft, 1 / fs)
+    fk = np.geomspace(fmin, fs / 2, nwin)
+    S = np.empty((nwin, len(f)), complex)
+    idx_all = np.arange(n)
+    for k, fc in enumerate(fk):
+        w = np.ones(n)
+        if pre_cycles is not None:
+            L = int(np.clip(pre_cycles / fc, pre_ms[0] * 1e-3, pre_ms[1] * 1e-3) * fs)
+            flat = int(0.3 * L)
+            a, b = peak - L, peak - flat
+            w[idx_all < a] = 0.0
+            if b > a:
+                seg = (idx_all >= a) & (idx_all < b)
+                w[seg] = 0.5 - 0.5 * np.cos(np.pi * (idx_all[seg] - a) / (b - a))
+        if post_cycles is not None:
+            L = int(np.clip(post_cycles / fc, post_ms[0] * 1e-3, post_ms[1] * 1e-3) * fs)
+            flat = int(0.3 * L)
+            a, b = peak + flat, peak + L
+            w[idx_all >= b] = 0.0
+            if b > a:
+                seg = (idx_all >= a) & (idx_all < b)
+                w[seg] *= 0.5 + 0.5 * np.cos(np.pi * (idx_all[seg] - a) / (b - a))
+        S[k] = rfft(h * w, nfft)
+    lf = np.log(np.maximum(f, fk[0]))
+    pos = np.interp(lf, np.log(fk), np.arange(nwin))
+    lo = np.floor(pos).astype(int)
+    hi = np.minimum(lo + 1, nwin - 1)
+    fr = pos - lo
+    cols = np.arange(len(f))
+    return irfft(S[lo, cols] * (1 - fr) + S[hi, cols] * fr, nfft)[:n]
+
+
+def resample_fir(h, fs_from, fs_to, fill_hf=True):
+    """Resample an FIR *filter* (not a signal).
+
+    scipy.signal.resample_poly preserves signal amplitude, which multiplies a filter's gain by up/down
+    (+6 dB for 48 -> 96 kHz).  This keeps the gain and, when upsampling, lets the band above the old
+    Nyquist pass at the filter's own gain near the top of the old band instead of being removed."""
+    from math import gcd
+    if int(fs_from) == int(fs_to):
+        return h
+    g = gcd(int(fs_from), int(fs_to))
+    up, down = int(fs_to) // g, int(fs_from) // g
+    y = signal.resample_poly(h, up, down) * (down / up)
+    if fill_hf and fs_to > fs_from:
+        n = len(y)
+        nf = next_fast_len(2 * n)
+        Y = rfft(y, nf)
+        f = rfftfreq(nf, 1 / fs_to)
+        ny = fs_from / 2
+        ref = (f >= 0.75 * ny) & (f <= 0.88 * ny)
+        gain = float(np.median(np.abs(Y[ref]))) if ref.any() else 1.0
+        pk = int(np.argmax(np.abs(y)))
+        Yr = Y[ref]
+        # phase reference: residual phase of the filter vs. a pure delay at the peak, averaged over the ref band
+        ph0 = float(np.angle(np.sum(Yr * np.exp(2j * np.pi * f[ref] * pk / fs_to)))) if ref.any() else 0.0
+        fill = gain * np.exp(1j * ph0 - 2j * np.pi * f * pk / fs_to)
+        x = np.clip((f - 0.88 * ny) / (0.06 * ny), 0, 1)
+        w = 0.5 - 0.5 * np.cos(np.pi * x)
+        y = irfft((1 - w) * Y + w * fill, nf)[:n]
+    return y
+
+
 def load_curve(path):
     fx, dbx = [], []
     for line in open(path):
@@ -304,7 +403,11 @@ def design_filter(f, d, fs, nfft, a, common_ref):
     cut = a.max_cut
     if getattr(a, "decay_control", False):  # stronger cuts of low-frequency modal peaks (shorter ringing)
         cut = np.where(f < 200, a.max_cut + 6.0, a.max_cut)
-    corr = np.clip(err, -cut, a.max_boost)
+    knee = float(getattr(a, "soft_knee", 0) or 0)
+
+    def limit(x):
+        return soft_limit(x, cut, a.max_boost, knee) if knee > 0 else np.clip(x, -cut, a.max_boost)
+    corr = limit(err)
     bass_off = 0.0
     if getattr(a, "keep_bass", False):      # keep the low band's average level: cuts and boosts balance out below ~300 Hz
         fsplit = min(300.0, float(a.fmax))
@@ -313,7 +416,7 @@ def design_filter(f, d, fs, nfft, a, common_ref):
             taper = np.clip((np.log(fsplit * 1.7) - np.log(np.maximum(f, 1e-3))) / np.log(1.7), 0, 1)
             for _ in range(2):              # re-balance once more after clipping
                 bass_off += -float(np.average(corr[band], weights=1.0 / np.maximum(f[band], 1.0)))
-                corr = np.clip(err + bass_off * taper * g, -cut, a.max_boost)
+                corr = limit(err + bass_off * taper * g)
             tgt = tgt + bass_off * taper
     corr = oct_smooth(corr, 1 / 12)
     mode = getattr(a, "phase_mode", "mixed")
@@ -333,6 +436,12 @@ def design_filter(f, d, fs, nfft, a, common_ref):
                 w[:p - n] = 0
                 w[p - n:p] = 0.5 - 0.5 * np.cos(np.pi * np.arange(n) / n)
                 h = h * w
+    fdp, fdq = getattr(a, "fd_pre_cycles", None), getattr(a, "fd_post_cycles", None)
+    if fdp is not None or fdq is not None:            # DRC-style frequency-dependent pre-echo / ringing truncation
+        peak = a.taps // 2 if mode == "linear" else int(a.delay_ms * 1e-3 * fs)
+        pre_max = min(30.0, a.taps / 2 / fs * 1000) if mode == "linear" else max(min(30.0, a.delay_ms), 1.0)
+        h = fd_truncate(h, peak, fs, nfft, fdp, fdq, pre_ms=(min(1.0, pre_max), pre_max),
+                        post_ms=(2.0, a.taps / fs * 1000))
     loss = 10 * np.log10(np.sum(h[a.taps:] ** 2) / np.sum(h ** 2) + 1e-30)
     h = h[:a.taps].copy()
     n = a.taps // 5

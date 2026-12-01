@@ -64,10 +64,13 @@ class Profile:
         self.has_subs = any(o["channel"] > 1 for o in outputs)
 
     @classmethod
-    def from_folder(cls, folder, stream_fs):
+    def from_folder(cls, folder, stream_fs, fix_resample=False):
         def load(p):
             fs, h = read_wav_mono(p)
             if fs != stream_fs:
+                if fix_resample:              # added: keep the filter's gain and pass the band above the old Nyquist
+                    import roomcorr as R
+                    return R.resample_fir(h, fs, stream_fs)
                 fr = Fraction(stream_fs, fs).limit_denominator(1000)
                 h = signal.resample_poly(h, fr.numerator, fr.denominator)
             return h
