@@ -7,7 +7,7 @@ roomcorr － 房間修正（測量 → 分析 → 目標曲線 → 濾波器 →
 
 【安裝（只做一次）】
 1. 把整個資料夾解壓縮到桌面。
-2. 在「終端機」執行：   bash ~/Desktop/RoomCorr/Install_RoomCorr.command
+2. 在「終端機」執行：   bash ~/Desktop/dsp/roomcorr/Install_RoomCorr.command
    需要 Python 3.10+（沒有的話先 brew install python@3.12）。
    腳本會：建立環境 → 編譯 App → 放進 /Applications → 詢問是否安裝 BlackHole → 自動檢查能不能啟動。
 3. 第一次開啟，允許「麥克風」存取。

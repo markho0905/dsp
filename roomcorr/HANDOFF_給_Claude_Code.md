@@ -1,6 +1,6 @@
 # RoomCorr 交接說明（給 Claude Code）
 
-更新：2026-11-12 02:30。原始碼在 ~/Desktop/RoomCorr（無 git；本檔也在此資料夾）。使用者以繁體中文溝通；回覆請用中文。
+更新：2026-11-12 02:30。原始碼在 ~/Desktop/dsp/roomcorr（git repo 根目錄是 ~/Desktop/dsp，roomcorr 是其中的子資料夾；本檔也在此資料夾）。使用者以繁體中文溝通；回覆請用中文。
 優先順序（使用者指示）：先把軟體的演算法與介面做好，做「通用」的功能；不要針對他房間的特定頻率做研究或調整，報告數據即可。
 
 ## 現況
@@ -74,6 +74,57 @@
 - 3D 瀑布圖在實機的大小／流暢度；一鍵最佳化的結果只在離線預測驗證，尚未用 REW 重新量測。
 - 低音砲功能沒有真實資料可測。
 
+## MIMO 支援喇叭（2026-11-12，雲端 session）
+- 舊版 `Analysis._mimo` 的問題（使用者回報「開 MIMO 後頻響更差」）：它只求解「左＋右總和」在三個量測點平坦（目標振幅 2×、所有位置共用同一個複數目標相位），
+  再把解出的兩條濾波器當成左右各自的校正；單獨看任一喇叭時並沒有被校正，而且 300–510 Hz 用複數混合 SISO 與 MIMO 兩個不相干的解，會產生梳狀凹陷。
+- 新版（Dirac ART 式）：每個來源聲道保留自己的 SISO 濾波器，另一顆喇叭多一條「支援路徑」（ds.hx["LR"]＝左聲道→右喇叭、["RL"]），
+  在每個同時量到 L、R 的位置上以最小平方聯合求解（逐頻點 2×2），目標振幅不超過 SISO 平均已達到的 +3 dB（不硬填共同深谷），
+  增益上限用「逐頻點加大正則化直到合規」而不是裁切。帶寬 `mimo_fmax`（預設 150 Hz，進階設定 60–300）、`mimo_support`（支援強度 0–100%）、
+  `mimo_mode`：space＝空間一致（目標相位沿用 SISO 的相位，只修每個位置的幅度，預設）、decay＝餘音控制（目標為主喇叭直達聲相位，
+  也抵消模態餘音；餘量多耗 3–5 dB，平均曲線可能略差）。
+- 引擎本來就支援任意 input→output 路徑（MatrixConv／Profile outputs）；匯出時多兩個檔 `<slot>_L_fromR.wav`、`<slot>_R_fromL.wav`，
+  設定檔資料夾改存 profile.json（save_multi_profile 支援每條路徑各自的 FIR：path 4-tuple (input, gain, h, suffix)）。
+  試聽／預覽用 MainWindow.design_profile；低音管理 build_bass_system 的 main_h 可含 "LR"/"RL"，交叉路徑套同樣的高通與延遲。
+- 顯示／預測都含支援路徑：Analysis.curves_for、_achieved、per[ch].after／stats（pairs 視窗）、AnalysisPage.ir_for（光譜圖／瀑布圖）、
+  firopt.Model(hx=…)（FIR 工具的預測與評估表）。
+- 測試：`python3 mimo_selftest.py`（合成矩形房間、兩喇叭共用模態、3 個位置；印出 SISO／兩種 MIMO 的每喇叭誤差、位置間差異、餘音）；
+  `QT_QPA_PLATFORM=offscreen python3 mimo_gui_check.py --shots 目錄`（真的跑 MainWindow：分析→開 MIMO→匯出→Profile.from_folder→Engine 卷積，
+  驗證左聲道單獨輸入時右喇叭在 40–120 Hz 有輸出、400 Hz 以上沒有）。合成房間結果（25–300 Hz）：
+  SISO 每喇叭 RMS 7.1 dB／位置間 1.9 dB → 空間一致 6.0／1.5（餘量 −2 dB）→ 餘音控制 5.3／1.1、餘音 −6%（餘量 −5 dB）。
+- 主喇叭目前只在位置 1–3（±30 cm）量測；MIMO 的效益隨位置數與分布增加，若要像 Dirac 一樣，量測流程應讓主喇叭也量 npos 個位置（待辦）。
+
+## 模態等化（2026-11-30，雲端 session）
+- 新模組 roomcorr_modal.py（Mäkivirta／Karjalainen 式）：不用房間尺寸，從量測 IR 直達聲後 30–730 ms 的低頻自由衰減（降取樣 1 kHz）
+  用 matrix pencil 擬合衰減正弦，取多個模型階數都穩定出現的極點；以「150 ms 後還剩多少」排序強弱（大阻尼大振幅的共振不算）。
+  detect_modes 分群容差 1.2 Hz（相鄰模態要保持分開，曾把 33／36 Hz 併成 34.3 Hz，零點落空反而讓餘音看起來更長）。
+- 每段 = 零點放在該喇叭自己量到的極點、新極點同頻率但 T60 縮到目標（預設＝250 Hz–1 kHz 中頻餘音，限 0.2–0.5 s；
+  進階設定可指定）；在模態頻率的衰減量 σ/σ' 最多 12 dB；每段都用該喇叭的量測驗證（1/6 倍頻程降 20 dB 時間至少縮短 10% 才採用）。
+- Analysis.design：先把模態等化乘進量測（R.prep(Hs×M)）再設計原本的幅度／相位修正，最後兩者串接，避免同一個峰被削兩次。
+  ds.modal_used、ds.decay（中央位置預測餘音）、design_text 與分析報告（房間模態清單、中頻正常餘音）。設定：modal、modal_t60（0＝自動）、modal_fmax。
+- 測試：`python3 modal_selftest.py`（合成房間：偵測對照理論模態、餘音 −4%）；mimo_gui_check.py 也開模態等化跑完整流程。
+  使用者 11/29 REW Bypass 量測（單一位置）預測：右喇叭 30–250 Hz 最長餘音 265→227 ms、中位數 137→133 ms（混合相位）；
+  最小相位 268→233、130→119 ms；增益不變。左喇叭只採用 63 Hz 一段（其他段驗證未通過）。
+- 注意：MIMO「空間一致」會抵銷部分餘音改善（設計文字會提示）；以縮短餘音為主時只開模態等化或用 MIMO「餘音控制」。
+- 主喇叭量測位置數（量測設定 npos_main，3–9，預設 3）：tasks_for(n_subs, n_pos, n_main) 讓主喇叭在位置 4..n_main 也量 L、R（不量 L+R），
+  分析、MIMO、模態等化自動使用所有位置；位置 4 以後統一叫「位置 N（聆聽區內自訂）」。MainWindow.tasks() 是唯一的任務清單來源。
+- 自訂名稱（2026-11-30）：量測頁上方「量測資料」下拉選單可切換舊量測，按鈕「新量測…／重新命名…／另存新檔…」都會問名稱
+  （roomcorr_measure.safe_name 去掉 / \ : * ? " < > | 等字元，同名自動加 -2）；第一次量測時也會先問名稱。
+  匯出頁新增「檔名」欄（export_cfg["names"][slot]，每個模式各自記住），按「確認儲存」時會再問一次；檔案是 檔名_L.wav、檔名_R.wav（MIMO 另有 _fromR／_fromL）。
+  切換量測時背景分析／設計若還在跑，結果會被丟棄並重算（a_for／d_for），不會把舊資料的結果蓋到新資料上。
+
+## 保護機制（2026-12-01，全部是選項，預設關閉；關閉時濾波器與之前逐位元相同，已驗證 20 組設計）
+- 新模組 roomcorr_guard.py，接在 roomcorr.design_filter 內，順序：位置一致性 → 低頻只削不補 → 軟限幅 → 提升斜率 → 預振鈴。
+  設定：guard_confidence、guard_bass（guard_bass_hz 0＝自動：1 倍頻程平滑後回到中頻 −6 dB 以內的最低頻率）、guard_soft、
+  guard_slope_on／guard_slope（只限制提升的斜率，削減不限，房間模態仍可窄削）、guard_pre／guard_pre_db（預設值 −30 dB）。
+  info[ch]["guard"] 記錄每一步做了什麼，design_text 有「保護機制」一行。
+- 預振鈴的定義（研究後決定）：不用單一的「主峰前能量比」（被低頻主導，又把用來抵消房間延遲能量的濾波器前響應也算進去）。
+  改為「聆聽位置聽到的、超出遮蔽時間的預振鈴」：濾波器 × 每個量測位置的響應，分 31.5 Hz–8 kHz 八度頻段（因果帶通＋Hilbert 包絡），
+  取比主到達早於該頻段預遮蔽時間（≤100 Hz 20 ms，≥1 kHz 2 ms，中間對數內插）的最大包絡，相對該頻段峰值的 dB，取所有位置與頻段最差者。
+  超過上限就把超額相位修正依 1, .8, .64 … 0 縮小。依據：預遮蔽約 1.5–20 ms；群延遲 200 Hz 以下 >10 ms 不易察覺、300 Hz 以上 1–3 ms 可察覺
+  （Blauert & Laws；Liski/Mäkivirta/Välimäki）；Dirac 論文稱約 −30 dB 以下不敏感（未經證實）。
+  量法驗證：未校正量測 −63～−78 dB、最小相位 −38～−54 dB、預設混合相位 −15～−22 dB（63／125 Hz）；使用者 REW 實測 1129 版 −12～−19 dB，吻合。
+
+
 ## 新增功能（2026-12-01，參考 DRC-FIR／DRCDesigner；全部預設關閉＝原演算法逐位元相同）
 在「濾波器 → 進階設定…」下方「新增功能」區塊，設定存在各模式的 slot settings：
 - **校正強度** `strength`（原本／輕／中／強）：DRC minimal/soft/normal/strong 概念。同時設定幅度視窗（Analysis.data_for(cycles,tmax)，有快取）、
@@ -81,7 +132,7 @@
 - **相位修正改用較短視窗** `ep_window/ep_cycles/ep_tmax_ms`：excess_phase 改用短視窗的 Hv/coh（DRC 的 EP 視窗），幅度仍用原視窗。
 - **頻率相依截斷** `fd_trunc/fd_pre_cycles/fd_post_cycles`：roomcorr.fd_truncate，DRC 的 ISPE（預振鈴）／RT（後振鈴）；
   以 fdw 相同手法（多視窗頻譜依頻率內插）。混合相位的預振鈴上限＝min(30 ms, 延遲)。
-- **軟性增益上限** `soft_knee`（dB，0＝硬切）：roomcorr.soft_limit，DRC PLStart 式指數軟膝。
+- （軟性增益上限 soft_knee 已移除：與 Mac 版保護機制的「軟限幅」guard_soft 重複，保留原本的 guard_soft。）
 - **預留餘量計算方式** `headroom_mode`（原本＝原始峰值／建議＝ERB 平滑正增益第 95 百分位 +1 dB，DRCDesigner 式）。
   ds.risk 永遠計算（不影響濾波器）：ERB 濾波器增益曲線、需要／建議衰減、sum|h| 最壞情況；濾波器頁「削波風險」檢視、分析報告文字。
 - **重採樣保持濾波器增益** `fix_resample`：roomcorr.resample_fir。原本 resample_poly 處理濾波器在 48→96 kHz 會 +6.0 dB、
