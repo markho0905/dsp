@@ -11,7 +11,8 @@ from scipy.fft import rfftfreq
 import roomcorr as R
 import roomcorr_analysis as A
 import roomcorr_dsp as D
-from roomcorr_measure import KINDS, kinds_for, positions_for, tasks_for
+from roomcorr_measure import KINDS, kinds_for, list_sessions, positions_for, tasks_for
+from roomcorr_paths import SESS_DIR
 from roomcorr_tabs import FAMILIES, Worker
 from roomcorr_theme import (BRIGHT, COBALT, MUTED, ORANGE, TEXT, Card, DashedMeter, GradientButton, LegendChip,
                             MatrixView, MicView, RadioCard, Segmented, Toggle, ToggleBanner, h_title)
@@ -27,7 +28,7 @@ def kind_name(k):
 
 
 def pos_name(p):
-    return {1: "中央", 2: "左 30 cm", 3: "右 30 cm"}.get(p, f"低音位置 {p}")
+    return {1: "中央", 2: "左 30 cm", 3: "右 30 cm"}.get(p, f"位置 {p}")
 
 
 class LabeledSlider(QWidget):
@@ -105,6 +106,22 @@ class MeasurePage(QWidget):
         b.clicked.connect(win.open_measure_settings)
         top.addWidget(b)
         root.addLayout(top)
+        srow = QHBoxLayout()
+        t = QLabel("量測資料")
+        t.setStyleSheet("font-weight:700;")
+        srow.addWidget(t)
+        self.cb_sess = QComboBox()
+        self.cb_sess.setMinimumWidth(260)
+        self.cb_sess.activated.connect(lambda i: win.open_session(self.cb_sess.itemText(i)))
+        srow.addWidget(self.cb_sess, 1)
+        self.b_sess = []
+        for label, fn in (("新量測…", win.prompt_new_session), ("重新命名…", win.rename_session),
+                          ("另存新檔…", win.save_session_as)):
+            bb = GradientButton(label, "outline")
+            bb.clicked.connect(fn)
+            srow.addWidget(bb)
+            self.b_sess.append(bb)
+        root.addLayout(srow)
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -184,16 +201,16 @@ class MeasurePage(QWidget):
         return kinds_for(self.win.mcfg["nsub"])
 
     def positions(self):
-        n = self.win.mcfg["npos"] if self.win.mcfg["nsub"] else 3
-        return positions_for(max(3, n))
+        m = self.win.mcfg
+        return positions_for(max(3, int(m.get("npos_main", 3)), m["npos"] if m["nsub"] else 0))
 
     def on_cell(self, kind, pos):
-        if (kind, pos) in set(tasks_for(self.win.mcfg["nsub"], self.win.mcfg["npos"])):
+        if (kind, pos) in set(self.win.tasks()):
             self.sel = (kind, pos)
             self.refresh()
 
     def on_mic(self, pos):
-        if (self.sel[0], pos) in set(tasks_for(self.win.mcfg["nsub"], self.win.mcfg["npos"])):
+        if (self.sel[0], pos) in set(self.win.tasks()):
             self.sel = (self.sel[0], pos)
             self.refresh()
 
@@ -206,7 +223,7 @@ class MeasurePage(QWidget):
     def refresh(self):
         w = self.win
         kinds, poss = self.kinds(), self.positions()
-        valid = set(tasks_for(w.mcfg["nsub"], w.mcfg["npos"]))
+        valid = set(w.tasks())
         self.matrix.rebuild([(k, n) for k, n in kinds], [(p, pos_name(p)) for p, _ in poss])
         done = 0
         for (k, p), cell in self.matrix.cells.items():
@@ -234,6 +251,19 @@ class MeasurePage(QWidget):
             self.cb_in.setCurrentIndex(i)
         self.cb_in.blockSignals(False)
         self.cal.setText(os.path.basename(w.mic_cal) if w.mic_cal else "（未使用）— 點此選擇")
+        self.cb_sess.blockSignals(True)
+        self.cb_sess.clear()
+        names = list_sessions(SESS_DIR)
+        cur = w.session.name if w.session else ""
+        if cur and cur not in names:
+            names.insert(0, cur)
+        self.cb_sess.addItems(names or ["（尚未量測，按「新量測…」或直接開始量測）"])
+        if cur:
+            self.cb_sess.setCurrentText(cur)
+        self.cb_sess.setEnabled(bool(names) and not w.measuring)
+        self.cb_sess.blockSignals(False)
+        for i, bb in enumerate(self.b_sess):
+            bb.setEnabled(not w.measuring and (i == 0 or w.session is not None))
 
     def set_progress(self, frac, text):
         self.bar.setValue(int(frac * 100))
@@ -335,7 +365,7 @@ class AnalysisPage(QWidget):
     def refresh_matrix(self):
         w = self.win
         kinds = [k for k in kinds_for(w.mcfg["nsub"]) if not k[0].startswith("S")]
-        poss = positions_for(3)
+        poss = positions_for(max(3, int(w.mcfg.get("npos_main", 3))))
         self.matrix.rebuild(kinds, [(p, pos_name(p)) for p, _ in poss])
         for (k, p), cell in self.matrix.cells.items():
             has = bool(w.session and w.session.has(k, p))
@@ -437,26 +467,41 @@ class AnalysisPage(QWidget):
             self.wf.set_data(t, f, Z, -40 if key[3] == "bass" else -35)
 
     def ir_for(self, sel, after):
-        """Impulse response of one matrix cell, optionally convolved with the designed filters."""
+        """Impulse response of one matrix cell, optionally convolved with the designed filters (all paths, so a
+        MIMO design shows the support speaker's contribution too)."""
         from scipy.signal import fftconvolve
         an, ds = self.win.analysis, self.win.design_result
         kind, pos = sel
         m = an.meas
+        l, r = m.get("L", {}).get(pos), m.get("R", {}).get(pos)
+
+        def add(*xs):
+            xs = [x for x in xs if x is not None]
+            n = max(len(x) for x in xs)
+            return sum(np.pad(x, (0, n - len(x))) for x in xs)
+        hx = getattr(ds, "hx", None) or {}
         if kind in ("L", "R"):
-            ir = m.get(kind, {}).get(pos)
+            ir = l if kind == "L" else r
             if ir is None:
                 return None
-            return fftconvolve(ir, ds.h[kind]) if after else np.asarray(ir, float)
-        l, r = m.get("L", {}).get(pos), m.get("R", {}).get(pos)
+            if not after:
+                return np.asarray(ir, float)
+            own = fftconvolve(ir, ds.h[kind])
+            oth = r if kind == "L" else l
+            x = hx.get(kind + ("R" if kind == "L" else "L"))
+            return add(own, fftconvolve(oth, x)) if (x is not None and oth is not None) else own
         if after and l is not None and r is not None:
             a, b = fftconvolve(l, ds.h["L"]), fftconvolve(r, ds.h["R"])
-            n = max(len(a), len(b))
-            return np.pad(a, (0, n - len(a))) + np.pad(b, (0, n - len(b)))
+            parts = [a, b]
+            if "RL" in hx:
+                parts.append(fftconvolve(l, hx["RL"]))
+            if "LR" in hx:
+                parts.append(fftconvolve(r, hx["LR"]))
+            return add(*parts)
         if pos in an.both:
             return np.asarray(an.both[pos], float)
         if l is not None and r is not None:
-            n = max(len(l), len(r))
-            return np.pad(l, (0, n - len(l))) + np.pad(r, (0, n - len(r)))
+            return add(l, r)
         return None
 
 
@@ -581,9 +626,12 @@ class FilterPage(QWidget):
         g.addWidget(self.boost, 4, 0)
         g.addWidget(self.cut, 4, 1)
         c.v.addLayout(g)
-        self.mimo = ToggleBanner("MIMO 聯合校正", "左右聲道與多個量測點一起計算")
+        self.mimo = ToggleBanner("MIMO 聯合校正（支援喇叭）", "低頻由另一顆喇叭發出支援訊號，一起把每個量測點修平（Dirac ART 式）；頻率上限與模式在「進階設定」")
         self.mimo.toggled.connect(lambda v: win.update_setting("mimo", v))
         c.v.addWidget(self.mimo)
+        self.modal = ToggleBanner("模態等化（縮短低頻餘音）", "自動找出房間模態，把它們的餘音縮短到接近中頻的正常餘音；目標時間與頻率上限在「進階設定」")
+        self.modal.toggled.connect(lambda v: win.update_setting("modal", v))
+        c.v.addWidget(self.modal)
         self.keep_bass = ToggleBanner("保留低頻能量", "300 Hz 以下削峰與補谷互相抵銷，低音整體音量不變（關閉＝低頻對齊目標曲線）")
         self.keep_bass.toggled.connect(lambda v: win.update_setting("keep_bass", v))
         c.v.addWidget(self.keep_bass)
@@ -630,6 +678,7 @@ class FilterPage(QWidget):
         self.cut.set(s["max_cut"])
         self.mimo.set_on(bool(s["mimo"]))
         self.keep_bass.set_on(bool(s.get("keep_bass", False)))
+        self.modal.set_on(bool(s.get("modal", False)))
         fs = int(s["out_fs"])
         if s["phase"] == "linear":
             self.info.setText(f"線性相位的延遲 = 長度 ÷ 2 ÷ 取樣率；{int(s['taps'])} taps、{fs / 1000:g} kHz 時約 "
@@ -680,6 +729,10 @@ class ExportPage(QWidget):
         row.addWidget(t)
         row.addStretch(1)
         c.v.addLayout(row)
+        c.v.addWidget(row_label("檔名（每個模式各自記住；儲存時也會再問一次）"))
+        self.prefix = QLineEdit(win.export_prefix())
+        self.prefix.editingFinished.connect(lambda: win.set_export_prefix(self.prefix.text()))
+        c.v.addWidget(self.prefix)
         c.v.addWidget(row_label("將寫出的檔案"))
         self.files = QLabel("")
         self.files.setStyleSheet(f"font-family:Menlo,monospace;font-size:13px;background:#F6F8FC;border-radius:10px;padding:12px;")
@@ -738,6 +791,8 @@ class ExportPage(QWidget):
 
     def sync(self):
         w = self.win
+        if not self.prefix.hasFocus():
+            self.prefix.setText(w.export_prefix())
         names = w.export_file_names()
         folder = self.folder.text()
         lines = []

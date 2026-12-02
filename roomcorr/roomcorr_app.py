@@ -11,7 +11,8 @@ import numpy as np
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar,
+                               QFormLayout, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+                               QProgressBar,
                                QPushButton, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 from scipy import signal
@@ -21,7 +22,8 @@ import roomcorr as R
 import roomcorr_analysis as A
 import roomcorr_dsp as D
 from roomcorr_engine import Engine, Profile
-from roomcorr_measure import Session, kinds_for, level_check, list_sessions, run_sweep, tasks_for, positions_for
+from roomcorr_measure import (Session, kinds_for, level_check, list_sessions, run_sweep, safe_name, tasks_for,
+                              positions_for, unique_dir)
 from roomcorr_pages import (AnalysisPage, BassPage, ExportPage, FilterPage, MeasurePage, TargetPage, kind_name,
                             pos_name)
 from roomcorr_paths import APP_DIR, LOG_FILE, PROFILE_DIR, SESS_DIR
@@ -216,6 +218,7 @@ class MeasureDialog(QDialog):
         self.rep = spin(1, 4, m["rep"])
         self.nsub = spin(0, 4, m["nsub"])
         self.npos = spin(3, 9, m["npos"])
+        self.npos_main = spin(3, 9, m.get("npos_main", 3))
         self.subch = [spin(1, 64, v) for v in m["subch"]]
         f.addRow("輸出裝置（DAC）", self.out)
         b_rs = QPushButton("找不到裝置？重新掃描")
@@ -228,6 +231,7 @@ class MeasureDialog(QDialog):
         f.addRow("掃頻長度", self.dur)
         f.addRow("掃頻音量", self.level)
         f.addRow("每項重複次數", self.rep)
+        f.addRow("主喇叭量測位置數（3＝中央與左右 30 cm；多量幾個聆聽區內的位置，多點／MIMO／模態等化會更穩）", self.npos_main)
         f.addRow("低音砲數量（0＝不量）", self.nsub)
         f.addRow("低音砲測量位置數", self.npos)
         for i, s in enumerate(self.subch):
@@ -253,7 +257,7 @@ class MeasureDialog(QDialog):
         m = self.win.mcfg
         m.update(m_out=self.out.currentText(), mic_ch=self.micch.value(), lout=self.lout.value(), rout=self.rout.value(),
                  rate=self.rate.currentData(), dur=self.dur.currentData(), level=self.level.value(),
-                 rep=self.rep.value(), nsub=self.nsub.value(), npos=self.npos.value(),
+                 rep=self.rep.value(), nsub=self.nsub.value(), npos=self.npos.value(), npos_main=self.npos_main.value(),
                  subch=[s.value() for s in self.subch])
         self.win.save_cfg()
         self.win.measureChanged.emit()
@@ -282,19 +286,62 @@ class AdvancedDialog(QDialog):
         self.head = dsp(0, 12, s["headroom"], " dB", 0.5)
         self.align = QCheckBox("左右時間對齊")
         self.align.setChecked(bool(s["align"]))
+        self.mimo_fmax = dsp(60, 300, s.get("mimo_fmax", 150.0), " Hz", 10)
+        self.mimo_sup = dsp(0, 100, 100 * float(s.get("mimo_support", 1.0)), " %", 10)
+        self.mimo_mode = QComboBox()
+        self.mimo_mode.addItem("空間一致（只修每個位置的幅度，較保守）", "space")
+        self.mimo_mode.addItem("餘音控制（也抵消低頻餘音，Dirac ART 式）", "decay")
+        self.mimo_mode.setCurrentIndex(1 if s.get("mimo_mode", "space") == "decay" else 0)
         f.addRow("混合相位的濾波器延遲", self.delay)
         f.addRow("相位修正上限（0＝關；可到 20 kHz）", self.pfmax)
         f.addRow("避免填深谷（0＝關）", self.dip)
         f.addRow("預振鈴上限（需小於延遲）", self.pre)
         f.addRow("預留餘量", self.head)
         f.addRow("", self.align)
+        f.addRow("MIMO 支援喇叭頻率上限", self.mimo_fmax)
+        f.addRow("MIMO 支援強度", self.mimo_sup)
+        f.addRow("MIMO 模式", self.mimo_mode)
+        self.modal_t60 = dsp(0, 1.0, s.get("modal_t60", 0.0), " s", 0.05)
+        self.modal_t60.setDecimals(2)
+        self.modal_fmax = dsp(60, 300, s.get("modal_fmax", 200.0), " Hz", 10)
+        f.addRow("模態等化目標餘音（0＝自動，跟中頻一樣）", self.modal_t60)
+        f.addRow("模態等化頻率上限", self.modal_fmax)
+        self.g_pre = QCheckBox("混合相位預振鈴上限：可聽的預振鈴超過時縮小相位修正（依頻段的遮蔽時間判斷）")
+        self.g_pre.setChecked(bool(s.get("guard_pre", False)))
+        self.g_pre_db = dsp(-60, -10, s.get("guard_pre_db", -30.0), " dB", 1)
+        self.g_bass = QCheckBox("低頻只削不補（在喇叭本身的低頻極限以下）")
+        self.g_bass.setChecked(bool(s.get("guard_bass", False)))
+        self.g_bass_hz = dsp(0, 100, s.get("guard_bass_hz", 0.0), " Hz", 5)
+        self.g_slope_on = QCheckBox("限制提升的斜率（去掉很窄的提升）")
+        self.g_slope_on.setChecked(bool(s.get("guard_slope_on", False)))
+        self.g_slope = dsp(6, 96, s.get("guard_slope", 24.0), " dB/oct", 6)
+        self.g_soft = QCheckBox("軟限幅（接近最大提升／衰減時平順收斂）")
+        self.g_soft.setChecked(bool(s.get("guard_soft", False)))
+        self.g_conf = QCheckBox("各位置不一致的頻段減少修正")
+        self.g_conf.setChecked(bool(s.get("guard_confidence", False)))
+        f.addRow("── 保護機制（選用，預設關閉）──", QLabel(""))
+        f.addRow("", self.g_pre)
+        f.addRow("　預振鈴上限（建議 −30）", self.g_pre_db)
+        f.addRow("", self.g_bass)
+        f.addRow("　只削不補的頻率（0＝自動偵測）", self.g_bass_hz)
+        f.addRow("", self.g_slope_on)
+        f.addRow("　提升的斜率上限", self.g_slope)
+        f.addRow("", self.g_soft)
+        f.addRow("", self.g_conf)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
         f.addRow(ok)
 
     def accept(self):
         self.win.update_many(dict(delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
-                                  pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked()))
+                                  pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked(),
+                                  mimo_fmax=self.mimo_fmax.value(), mimo_support=self.mimo_sup.value() / 100.0,
+                                  mimo_mode=self.mimo_mode.currentData(), modal_t60=self.modal_t60.value(),
+                                  modal_fmax=self.modal_fmax.value(), guard_pre=self.g_pre.isChecked(),
+                                  guard_pre_db=self.g_pre_db.value(), guard_bass=self.g_bass.isChecked(),
+                                  guard_bass_hz=self.g_bass_hz.value(), guard_slope_on=self.g_slope_on.isChecked(),
+                                  guard_slope=self.g_slope.value(), guard_soft=self.g_soft.isChecked(),
+                                  guard_confidence=self.g_conf.isChecked()))
         super().accept()
 
 
@@ -557,7 +604,7 @@ class MainWindow(QMainWindow):
             m_in = next((d["name"] for d in self.devs if d["max_input_channels"] >= 1 and d["max_output_channels"] == 0
                          and "blackhole" not in d["name"].lower()), self.mic_devices[0] if self.mic_devices else "")
         self.mcfg = dict(m_in=m_in, m_out=a_out, mic_ch=1, lout=1, rout=2, rate=48000, dur=8, level=-24, rep=1,
-                         nsub=0, npos=5, subch=[3, 4, 5, 6])
+                         nsub=0, npos=5, npos_main=3, subch=[3, 4, 5, 6])
         self.mcfg.update(saved)
         self.mcfg["m_in"] = saved.get("m_in") or m_in
         self.bass_cfg = dict(fc=80.0, fam="linkwitz-riley", order=4, phase="linear", method="mso", main="design",
@@ -714,6 +761,23 @@ class MainWindow(QMainWindow):
             outs.append(dict(name=o["name"], channel=o["channel"], paths=paths))
         return Profile("試聽 FIR", None, None, fs, outputs=outs)
 
+    def design_outputs(self, ds, fs_from, fs_to):
+        """Engine output set for a design result: L/R own filters plus, for a MIMO design, the support path from the
+        other source channel (input index 0 = L programme, 1 = R programme)."""
+        rs = lambda h: self._resample(np.asarray(h, float), fs_from, fs_to)
+        hx = getattr(ds, "hx", None) or {}
+        outs = []
+        for i, c in enumerate("LR"):
+            oth = "R" if c == "L" else "L"
+            paths = [(i, rs(ds.h[c]), 1.0)]
+            if (oth + c) in hx:
+                paths.append((1 - i, rs(hx[oth + c]), 1.0))
+            outs.append(dict(name=c, channel=i, paths=paths))
+        return outs
+
+    def design_profile(self, ds, fs_from, fs_to, name):
+        return Profile(name, None, None, fs_to, outputs=self.design_outputs(ds, fs_from, fs_to))
+
     def set_preview(self, on, bypass=False):
         """Export page: play the currently designed (not yet saved) filter through the engine."""
         ds, an = self.design_result, self.analysis
@@ -722,8 +786,7 @@ class MainWindow(QMainWindow):
             self.apply_selection()
             return
         fs = self.audio_rate()
-        hl, hr = (self._resample(np.asarray(ds.h[c], float), an.fs, fs) for c in "LR")
-        self.preview_prof = None if bypass else Profile("預覽", hl, hr, fs)
+        self.preview_prof = None if bypass else self.design_profile(ds, an.fs, fs, "預覽")
         self.preview_bypass = bypass
         if not self.engine.running and not self.measuring:
             self.start_audio()
@@ -876,21 +939,95 @@ class MainWindow(QMainWindow):
 
     def ensure_session(self):
         if self.session is None:
-            self.new_session()
+            self.new_session(self.ask_name("新量測", "這次量測要叫什麼名字？", time.strftime("%Y%m%d-%H%M%S")))
         return self.session
 
-    def new_session(self):
-        self.session = Session(os.path.join(SESS_DIR, time.strftime("%Y%m%d-%H%M%S")))
+    def ask_name(self, title, label, default):
+        """Ask for a file / folder name; returns a safe name (default when cancelled or empty)."""
+        text, ok = QInputDialog.getText(self, title, label, text=default)
+        return safe_name(text, default) if ok else default
+
+    def new_session(self, name=None):
+        name = safe_name(name or "", time.strftime("%Y%m%d-%H%M%S"))
+        self.session = Session(unique_dir(SESS_DIR, name))
         self.analysis = None
         self.design_result = None
         self.save_cfg()
         self.measureChanged.emit()
 
+    # ---- measurement data (sessions): new / open / rename / save as, each with a user-chosen name
+    def prompt_new_session(self):
+        if self.measuring:
+            return
+        name, ok = QInputDialog.getText(self, "新量測", "這次量測要叫什麼名字？（例如：客廳 5 點 1130）",
+                                        text=time.strftime("%Y%m%d-%H%M%S"))
+        if ok:
+            self.new_session(name)
+            self.status(f"已建立新量測「{self.session.name}」")
+
+    def open_session(self, name):
+        if self.measuring or not name or (self.session is not None and self.session.name == name):
+            return
+        path = os.path.join(SESS_DIR, name)
+        if not os.path.isdir(path):
+            return
+        self.session = Session(path)
+        self.analysis = None
+        self.design_result = None
+        self.save_cfg()
+        self.measureChanged.emit()
+        s = self.session
+        if any(s.has("L", p) for p in (1, 2, 3)) and any(s.has("R", p) for p in (1, 2, 3)):
+            self.run_analysis()
+
+    def rename_session(self):
+        s = self.session
+        if s is None or self.measuring:
+            return
+        name, ok = QInputDialog.getText(self, "重新命名量測", "新的名稱：", text=s.name)
+        name = safe_name(name, "")
+        if not ok or not name or name == s.name:
+            return
+        dst = unique_dir(SESS_DIR, name)
+        try:
+            os.rename(s.root, dst)
+        except OSError as e:
+            QMessageBox.warning(self, "無法重新命名", str(e))
+            return
+        self.session = Session(dst)
+        self.save_cfg()
+        self.measureChanged.emit()
+        self.status(f"已重新命名為「{self.session.name}」")
+
+    def save_session_as(self):
+        import shutil
+        s = self.session
+        if s is None or self.measuring:
+            return
+        name, ok = QInputDialog.getText(self, "另存量測資料", "存成的名稱：", text=f"{s.name} 副本")
+        name = safe_name(name, "")
+        if not ok or not name:
+            return
+        dst = unique_dir(SESS_DIR, name)
+        try:
+            shutil.copytree(s.root, dst)
+        except OSError as e:
+            QMessageBox.warning(self, "無法另存", str(e))
+            return
+        self.session = Session(dst)                 # keep working on the copy; the analysis is the same data
+        self.save_cfg()
+        self.measureChanged.emit()
+        self.status(f"已另存為「{self.session.name}」")
+
+    def tasks(self):
+        m = self.mcfg
+        return tasks_for(m["nsub"], m["npos"], int(m.get("npos_main", 3)))
+
     def start_measure(self, only=None):
         if self.measuring or self.mworker is not None:
             return
         s = self.ensure_session()
-        every = tasks_for(self.mcfg["nsub"], self.mcfg["npos"])
+        every = self.tasks()
         queue = [x for x in every if (x == only if only else not s.has(*x))]
         if only is None and not queue:
             if QMessageBox.question(self, "重新測量", "所有項目都已測量。要全部重測嗎？") != QMessageBox.Yes:
@@ -994,10 +1131,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ analysis / design
     def run_analysis(self):
         if self.aworker is not None:
+            self.a_dirty = True                  # re-run for the current session when the running one finishes
             return
         s = self.session
         if s is None:
             return
+        self.a_for = s.root
         meas, both, fs = s.load()
         if not meas["L"] or not meas["R"]:
             self.status("至少需要左、右喇叭各一個位置的測量。")
@@ -1012,6 +1151,10 @@ class MainWindow(QMainWindow):
 
     def _analysis_done(self, an):
         self.aworker = None
+        if getattr(self, "a_dirty", False) or self.session is None or self.session.root != getattr(self, "a_for", None):
+            self.a_dirty = False                 # the session changed while this analysis ran: discard, analyse again
+            self.run_analysis()
+            return
         self.analysis = an
         self.design_result = None
         self.status("分析完成")
@@ -1038,6 +1181,7 @@ class MainWindow(QMainWindow):
             return
         p = A.params_from_settings(self.cur)
         an = self.analysis
+        self.d_for = an
         self.dworker = Worker(lambda prog: an.design(p))
         self.dworker.done.connect(self._design_done)
         self.dworker.failed.connect(self._design_failed)
@@ -1045,6 +1189,10 @@ class MainWindow(QMainWindow):
 
     def _design_done(self, ds):
         self.dworker = None
+        if self.analysis is not getattr(self, "d_for", None):   # designed for an analysis that has been replaced
+            if self.analysis is not None:
+                self.run_design()
+            return
         self.design_result = ds
         self.designChanged.emit()
         if self.d_dirty:
@@ -1056,9 +1204,24 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "計算失敗", msg)
 
     # ------------------------------------------------------------ export
+    def export_prefix(self):
+        """File-name prefix of the exported filters for the current slot (user-chosen, default std/night/movie)."""
+        names = self.export_cfg.get("names") or {}
+        return safe_name(names.get(self.slot, ""), {"std": "std", "night": "night", "movie": "movie"}[self.slot])
+
+    def set_export_prefix(self, text):
+        names = dict(self.export_cfg.get("names") or {})
+        names[self.slot] = safe_name(text, "")
+        self.export_cfg["names"] = names
+        self.save_cfg()
+        self.stateChanged.emit()
+
     def export_file_names(self):
-        pre = {"std": "std", "night": "night", "movie": "movie"}[self.slot]
+        pre = self.export_prefix()
         names = [f"{pre}_L.wav", f"{pre}_R.wav"]
+        ds = getattr(self, "design_result", None)
+        if ds is not None and getattr(ds, "hx", None):
+            names += [f"{pre}_L_fromR.wav", f"{pre}_R_fromL.wav"]
         bp = self.pages.get("bass") if hasattr(self, "pages") else None
         if bp is not None and bp.applied:
             names += [f"{pre}_{nm}.wav" for nm, _ in bp.applied["G"]]
@@ -1112,26 +1275,46 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "還沒有濾波器", "請先完成量測與分析。")
             return
         s = self.cur
-        pre = {"std": "std", "night": "night", "movie": "movie"}[self.slot]
+        if not quiet:
+            name, ok = QInputDialog.getText(self, "儲存濾波器", "檔名（會存成 檔名_L.wav、檔名_R.wav …）：",
+                                            text=self.export_prefix())
+            if not ok:
+                return
+            self.set_export_prefix(name)
+        pre = self.export_prefix()
         outs, info = None, None
         bp = self.pages["bass"]
+        hx = getattr(ds, "hx", None) or {}
         if bp.applied:
-            main_h = {c: ds.h[c] / ds.scale for c in "LR"} if self.bass_cfg["main"] == "design" else None
+            main_h = None
+            if self.bass_cfg["main"] == "design":
+                main_h = {c: ds.h[c] / ds.scale for c in "LR"}
+                main_h.update({k: v / ds.scale for k, v in hx.items()})
             outs, info = bp.build_outputs(main_h, int(s["taps"]))
-            n = 1 << 17
-            from scipy.fft import rfft
-            mx = max(float(np.abs(sum(rfft(o["h"], n) * g for _, g in o["paths"])).max()) for o in outs)
-            sc = min(1.0, 10 ** (-1.0 / 20) / mx)
+            sc = min(1.0, 10 ** (-1.0 / 20) / D.output_peak_gain(outs))
+            D.scale_outputs(outs, sc)
+            files = {}
             for o in outs:
-                o["h"] = o["h"] * sc
-            files = {f"{pre}_{o['name']}.wav": o["h"] for o in outs}
+                files[f"{pre}_{o['name']}.wav"] = o["h"]
+                for pth in o["paths"]:
+                    if len(pth) >= 4:
+                        files[f"{pre}_{o['name']}{pth[3]}.wav"] = pth[2]
         else:
             files = {f"{pre}_L.wav": ds.h["L"], f"{pre}_R.wav": ds.h["R"]}
+            if "RL" in hx:
+                files[f"{pre}_L_fromR.wav"] = hx["RL"]          # right programme -> left speaker (support)
+            if "LR" in hx:
+                files[f"{pre}_R_fromL.wav"] = hx["LR"]          # left programme -> right speaker (support)
+            if hx:
+                outs = [dict(name="L", channel=1, h=ds.h["L"], paths=[(0, 1.0)] + ([(1, 1.0, hx["RL"], "_fromR")] if "RL" in hx else [])),
+                        dict(name="R", channel=2, h=ds.h["R"], paths=[(1, 1.0)] + ([(0, 1.0, hx["LR"], "_fromL")] if "LR" in hx else []))]
         out_fs = int(s["out_fs"])
         folder = self.export_cfg["folder"]
         exist = [n for n in files if os.path.exists(os.path.join(folder, n))]
         if self.export_cfg["ask"] and not quiet:
             txt = f"將寫入資料夾：\n{folder}\n\n" + "\n".join(files) + f"\n\n取樣率 {out_fs / 1000:g} kHz；同一組濾波器也會存成「{self.slot_name()}」設定檔。"
+            if hx:
+                txt += "\n（MIMO：_fromL／_fromR 是另一聲道送到這顆喇叭的支援濾波器，外部卷積器需以 2×2 矩陣載入。）"
             if exist:
                 txt += "\n\n⚠ 以下檔案已存在，會被覆蓋：\n" + "\n".join(exist)
             if QMessageBox.question(self, "確認儲存", txt) != QMessageBox.Yes:
