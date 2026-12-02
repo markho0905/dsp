@@ -1,5 +1,7 @@
 """roomcorr_pages.py - the six pages (量測 / 分析 / 目標曲線 / 濾波器 / 低頻控制 / 匯出) following the design deck."""
+import json
 import os
+import time
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
@@ -620,7 +622,26 @@ class FilterPage(QWidget):
         self.risk_info.setStyleSheet(f"color:{MUTED};")
         self.risk_info.hide()
         c.v.addWidget(self.risk_info)
-        root.addWidget(c, 1)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(16)
+        bottom.addWidget(c, 3)
+        # ---- 目前掛上去的濾波器（目前模式已存檔、引擎載入的那一組）
+        m = Card("目前掛上去的濾波器")
+        self.m_state = QLabel("")
+        self.m_state.setStyleSheet("font-weight:700;")
+        self.m_info = QLabel("")
+        self.m_info.setWordWrap(True)
+        self.m_info.setStyleSheet(f"color:{MUTED};")
+        self.m_curve = CurveWidget()
+        self.m_curve.editable = False
+        self.m_curve.set_range(-20, 10, 5)
+        self.m_curve.setMinimumHeight(180)
+        m.v.addWidget(self.m_state)
+        m.v.addWidget(self.m_info)
+        m.v.addWidget(self.m_curve, 1)
+        bottom.addWidget(m, 2)
+        root.addLayout(bottom, 1)
+        self._m_cache = (None, None)
         win.settingsChanged.connect(self.sync)
         win.stateChanged.connect(self.sync)
         win.designChanged.connect(self.plot)
@@ -638,6 +659,7 @@ class FilterPage(QWidget):
         self.cut.set(s["max_cut"])
         self.mimo.set_on(bool(s["mimo"]))
         self.keep_bass.set_on(bool(s.get("keep_bass", False)))
+        self.refresh_mounted()
         fs = int(s["out_fs"])
         if s["phase"] == "linear":
             self.info.setText(f"線性相位的延遲 = 長度 ÷ 2 ÷ 取樣率；{int(s['taps'])} taps、{fs / 1000:g} kHz 時約 "
@@ -646,6 +668,66 @@ class FilterPage(QWidget):
             self.info.setText("最小相位：沒有預振鈴，不修正相位（延遲接近 0）。")
         else:
             self.info.setText(f"混合：最小相位的幅度修正，加上 {s['phase_fmax']:.0f} Hz 以下的相位修正，延遲約 {s['delay_ms']:.0f} ms。")
+
+    def refresh_mounted(self):
+        """Show the filter that is mounted for the current mode (the saved profile the engine plays)."""
+        w = self.win
+        prof = getattr(w, "profiles", {}).get(w.slot)
+        name = w.slot_name()
+        if prof is None:
+            self.m_state.setText(f"「{name}」還沒有掛上濾波器")
+            self.m_info.setText("按「⚡ 自動最佳化並套用」或到「匯出」存檔後，就會掛在這個模式上。")
+            self.m_curve.set_series([])
+            self._m_cache = (None, None)
+            return
+        if getattr(w, "global_bypass", False):
+            st = "Bypass 中（聲音沒有經過濾波器）"
+        elif getattr(w, "preview_prof", None) is not None:
+            st = "正在試聽未存檔的濾波器（不是這一組）"
+        elif getattr(w, "audition_h", None) is not None:
+            st = "FIR 工具試聽中（這一組＋試聽鏈）"
+        elif not w.enabled:
+            st = "已掛上，校正關閉中"
+        elif not w.engine.running:
+            st = "已掛上，校正開啟（音訊尚未啟動）"
+        else:
+            st = "播放中"
+        self.m_state.setText(f"「{name}」：{st}")
+        folder = w.slot_folder()
+        meta, sset = {}, {}
+        try:
+            meta = json.load(open(os.path.join(folder, "mounted.json")))
+        except Exception:  # noqa: BLE001
+            files = [os.path.join(folder, x) for x in os.listdir(folder) if x.endswith(".wav")] if os.path.isdir(folder) else []
+            if files:
+                meta = dict(source="未知", time=time.strftime("%Y-%m-%d %H:%M:%S",
+                                                              time.localtime(max(os.path.getmtime(x) for x in files))))
+        try:
+            sset = json.load(open(os.path.join(folder, "settings.json")))
+        except Exception:  # noqa: BLE001
+            pass
+        mains = [o for o in prof.outputs if o["channel"] <= 1]
+        taps = max((len(h) for o in prof.outputs for _, h, _ in o["paths"]), default=0)
+        lines = [f"來源：{meta.get('source', '未知')}　存檔時間：{meta.get('time', '—')}",
+                 f"輸出：{'、'.join(o['name'] for o in prof.outputs)}；長度 {taps} 點、{prof.fs / 1000:g} kHz",
+                 f"中頻增益 {20 * np.log10(max(prof.mid_gain, 1e-6)):+.1f} dB；最高增益 "
+                 f"{20 * np.log10(max(prof.peak_gain, 1e-6)):+.1f} dB"]
+        if sset:
+            ph = {"min": "最小相位", "linear": "線性相位", "mixed": "混合"}.get(sset.get("phase"), sset.get("phase", "—"))
+            lines.append(f"相位 {ph}、目標「{sset.get('preset', '—')}」、最大提升 {float(sset.get('max_boost', 0)):.1f} dB、"
+                         f"最大衰減 {float(sset.get('max_cut', 0)):.1f} dB")
+        self.m_info.setText("\n".join(lines))
+        if self._m_cache[0] is not prof:
+            n = 1 << 15
+            f = rfftfreq(n, 1 / prof.fs)
+            ix = np.unique(np.geomspace(2, len(f) - 1, 500).astype(int))
+            series = []
+            for o, col in zip(mains, (BRIGHT, COBALT)):
+                F = np.abs(sum(np.fft.rfft(np.asarray(h, float) * g, n) for _, h, g in o["paths"]))
+                db = 10 * np.log10(R.oct_smooth(F ** 2, 1 / 12) + 1e-20)
+                series.append((f"{o['name']} 濾波器", col, f[ix], db[ix], 2.0, False))
+            self._m_cache = (prof, series)
+        self.m_curve.set_series(self._m_cache[1])
 
     def plot(self):
         an, ds = self.win.analysis, self.win.design_result

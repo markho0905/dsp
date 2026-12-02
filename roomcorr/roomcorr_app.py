@@ -1083,13 +1083,19 @@ class MainWindow(QMainWindow):
             return
         p = A.params_from_settings(self.cur)
         an = self.analysis
+        gen = getattr(self, "_design_gen", 0)
         self.dworker = Worker(lambda prog: an.design(p))
-        self.dworker.done.connect(self._design_done)
+        self.dworker.done.connect(lambda ds, g=gen: self._design_done(ds, g))
         self.dworker.failed.connect(self._design_failed)
         self.dworker.start()
 
-    def _design_done(self, ds):
+    def _design_done(self, ds, gen=None):
         self.dworker = None
+        if gen is not None and gen != getattr(self, "_design_gen", 0):
+            if self.d_dirty:                        # settings changed after the optimisation: recompute
+                self.d_dirty = False
+                self.run_design()
+            return                                  # started before the last auto-optimisation: stale
         self.design_result = ds
         self.designChanged.emit()
         if self.d_dirty:
@@ -1127,33 +1133,65 @@ class MainWindow(QMainWindow):
             self.run_analysis()
             self._auto_pending = True
             return
-        if self.aworker is not None or getattr(self, "oworker", None) is not None:
+        if self.aworker is not None:                # analysis still running: optimise right after it
+            self._auto_pending = True
+            self.status("分析中，完成後會自動最佳化")
             return
+        # 防呆：每按一次就是一個新請求；只有最後一次請求算出來的結果會被套用
+        self._auto_req = getattr(self, "_auto_req", 0) + 1
+        if getattr(self, "oworker", None) is not None:
+            self.status("自動最佳化重新開始：只會套用最後一次按下所算出的濾波器")
+            return                                  # the running job is discarded and restarted when it ends
+        self._start_auto()
+
+    def _start_auto(self):
+        req, slot = self._auto_req, self.slot
         an, s0 = self.analysis, dict(self.cur)
         cons = float(self.cfg.value("auto_conservative", 0.5))
         self.status("自動最佳化中…")
         self.oworker = Worker(lambda prog: A.auto_settings(an, s0, cons, prog))
         self.oworker.progress.connect(self.status)
-        self.oworker.done.connect(self._auto_done)
-        self.oworker.failed.connect(lambda m: (setattr(self, "oworker", None), QMessageBox.warning(self, "自動最佳化失敗", m)))
+        self.oworker.done.connect(lambda res, r=req, sl=slot, a=an: self._auto_done(res, r, sl, a))
+        self.oworker.failed.connect(lambda m, r=req, sl=slot, a=an: self._auto_failed(m, r, sl, a))
         self.oworker.start()
 
-    def _auto_done(self, res):
+    def _auto_stale(self, req, slot, an):
+        """True (and handled) when a finished job is not the latest request: restart or drop it."""
+        if slot != self.slot or an is not self.analysis:
+            self.status("模式或量測資料已變更，這次自動最佳化的結果已捨棄（請再按一次）")
+            return True
+        if req != getattr(self, "_auto_req", req):
+            self._start_auto()                      # newer press happened while computing: recompute, discard this one
+            return True
+        return False
+
+    def _auto_failed(self, msg, req, slot, an):
         self.oworker = None
+        if not self._auto_stale(req, slot, an):
+            QMessageBox.warning(self, "自動最佳化失敗", msg)
+
+    def _auto_done(self, res, req=None, slot=None, an=None):
+        self.oworker = None
+        if req is not None and self._auto_stale(req, slot, an):
+            return
         cand, lines, ds = res
         self.cur.update(cand)
         self.save_cfg()
+        # any design computed before this result is stale: drop it so it can't replace the optimised filter
+        self._design_gen = getattr(self, "_design_gen", 0) + 1
+        self.design_timer.stop()
+        self.d_dirty = False
         self.design_result = ds
         self.settingsChanged.emit()
         self.designChanged.emit()
-        self.export_current(quiet=True)
+        self.export_current(quiet=True, replace=True, source="自動最佳化")
         self.set_enabled(True)
         self.goto("analysis")
         QMessageBox.information(self, "自動最佳化完成",
                                 "\n".join(lines) + f"\n\n濾波器已存入「{self.slot_name()}」並開啟校正。"
                                 "可到「分析」頁比較曲線，或用 REW 重新量測驗證。")
 
-    def export_current(self, quiet=False):
+    def export_current(self, quiet=False, replace=False, source="匯出"):
         ds, an = self.design_result, self.analysis
         if ds is None or an is None:
             QMessageBox.information(self, "還沒有濾波器", "請先完成量測與分析。")
@@ -1200,6 +1238,15 @@ class MainWindow(QMainWindow):
                     os.remove(pj)
             with open(os.path.join(sf, "settings.json"), "w") as fh:
                 json.dump(self.cur, fh, ensure_ascii=False, indent=1)
+            with open(os.path.join(sf, "mounted.json"), "w") as fh:
+                json.dump(dict(source=source, time=time.strftime("%Y-%m-%d %H:%M:%S"), fs=int(an.fs)), fh,
+                          ensure_ascii=False, indent=1)
+            if replace:                             # 直接覆蓋：前一組濾波器（舊的多輸出檔、.bak）不保留
+                keep = {"settings.json", "mounted.json"} | ({f"{o['name']}.wav" for o in outs} | {"profile.json"}
+                                                           if outs else {"L.wav", "R.wav"})
+                for fn in os.listdir(sf):
+                    if fn not in keep and (fn.endswith((".wav", ".bak")) or fn == "profile.json"):
+                        os.remove(os.path.join(sf, fn))
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "儲存失敗", str(e))
             return
