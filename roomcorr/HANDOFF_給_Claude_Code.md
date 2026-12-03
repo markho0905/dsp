@@ -47,6 +47,10 @@
 ## 演算法重點
 - 音量對齊（2026-11-12 02:30）：Profile.mid_gain＝濾波器 300 Hz–3 kHz 的線性增益；level_match 開啟時引擎在 **Bypass 路徑**乘上
   這個增益（只衰減、不削波），濾波路徑不再提升。Engine.select(prof, ref) 的 ref 是 Bypass 要對齊的設定檔；頂欄 Bypass 按鈕顯示對齊 dB。
+- Bypass 時間對齊（2026-12-03）：Profile.latency＝主聲道濾波器脈衝峰值位置（混合相位≈delay_ms、線性相位≈taps/2，
+  取左右較小者，左右對齊延遲仍留在濾波器內）。引擎把輸入寫進 2 秒環形緩衝，Bypass 路徑讀延遲 latency 後的訊號，
+  所以按 B 切換不會跳時間、交叉淡化不會疊出回音。Bypass 期間參考設定檔的卷積器持續運算，切回來即無縫；
+  閒置過的卷積器重新啟用時先清空歷史。測試：`python roomcorr/tests/test_engine_bypass.py`。
 - 保留低頻能量（設定 keep_bass，roomcorr.design_filter）：300 Hz 以下以 1/f 加權讓修正量平均為 0（含 1.7 倍八度的過渡），
   目標曲線在低頻同步平移，回報用的 tgt 也跟著移；info['bass_off'] 記錄平移量。離線測試：左低頻平均 8.0→7.0 dB（關閉時 2.2）。
 - 一鍵最佳化（roomcorr_firopt.optimise）：每聲道貪婪加 PEQ（f_iir 以下自然相位，以上線性相位），每個再用 L-BFGS-B 微調，最後聯合微調；
