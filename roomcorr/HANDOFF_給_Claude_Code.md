@@ -1,6 +1,6 @@
 # RoomCorr 交接說明（給 Claude Code）
 
-更新：2026-11-12 02:30。原始碼在 ~/Desktop/RoomCorr（無 git；本檔也在此資料夾）。使用者以繁體中文溝通；回覆請用中文。
+更新：2026-11-12 02:30。原始碼在 ~/Desktop/dsp/roomcorr（git repo 根目錄是 ~/Desktop/dsp，roomcorr 是其中的子資料夾；本檔也在此資料夾）。使用者以繁體中文溝通；回覆請用中文。
 優先順序（使用者指示）：先把軟體的演算法與介面做好，做「通用」的功能；不要針對他房間的特定頻率做研究或調整，報告數據即可。
 
 ## 現況
@@ -47,6 +47,10 @@
 ## 演算法重點
 - 音量對齊（2026-11-12 02:30）：Profile.mid_gain＝濾波器 300 Hz–3 kHz 的線性增益；level_match 開啟時引擎在 **Bypass 路徑**乘上
   這個增益（只衰減、不削波），濾波路徑不再提升。Engine.select(prof, ref) 的 ref 是 Bypass 要對齊的設定檔；頂欄 Bypass 按鈕顯示對齊 dB。
+- Bypass 時間對齊（2026-12-03）：Profile.latency＝主聲道濾波器脈衝峰值位置（混合相位≈delay_ms、線性相位≈taps/2，
+  取左右較小者，左右對齊延遲仍留在濾波器內）。引擎把輸入寫進 2 秒環形緩衝，Bypass 路徑讀延遲 latency 後的訊號，
+  所以按 B 切換不會跳時間、交叉淡化不會疊出回音。Bypass 期間參考設定檔的卷積器持續運算，切回來即無縫；
+  閒置過的卷積器重新啟用時先清空歷史。測試：`python roomcorr/tests/test_engine_bypass.py`。
 - 保留低頻能量（設定 keep_bass，roomcorr.design_filter）：300 Hz 以下以 1/f 加權讓修正量平均為 0（含 1.7 倍八度的過渡），
   目標曲線在低頻同步平移，回報用的 tgt 也跟著移；info['bass_off'] 記錄平移量。離線測試：左低頻平均 8.0→7.0 dB（關閉時 2.2）。
 - 一鍵最佳化（roomcorr_firopt.optimise）：每聲道貪婪加 PEQ（f_iir 以下自然相位，以上線性相位），每個再用 L-BFGS-B 微調，最後聯合微調；
@@ -124,3 +128,27 @@
   （Blauert & Laws；Liski/Mäkivirta/Välimäki）；Dirac 論文稱約 −30 dB 以下不敏感（未經證實）。
   量法驗證：未校正量測 −63～−78 dB、最小相位 −38～−54 dB、預設混合相位 −15～−22 dB（63／125 Hz）；使用者 REW 實測 1129 版 −12～−19 dB，吻合。
 
+
+## 新增功能（2026-12-01，參考 DRC-FIR／DRCDesigner；全部預設關閉＝原演算法逐位元相同）
+在「濾波器 → 進階設定…」下方「新增功能」區塊，設定存在各模式的 slot settings：
+- **校正強度** `strength`（原本／輕／中／強）：DRC minimal/soft/normal/strong 概念。同時設定幅度視窗（Analysis.data_for(cycles,tmax)，有快取）、
+  相位視窗、後振鈴截斷（STRENGTHS 表）。個別勾選的相位視窗／頻率相依截斷優先。
+- **相位修正改用較短視窗** `ep_window/ep_cycles/ep_tmax_ms`：excess_phase 改用短視窗的 Hv/coh（DRC 的 EP 視窗），幅度仍用原視窗。
+- **頻率相依截斷** `fd_trunc/fd_pre_cycles/fd_post_cycles`：roomcorr.fd_truncate，DRC 的 ISPE（預振鈴）／RT（後振鈴）；
+  以 fdw 相同手法（多視窗頻譜依頻率內插）。混合相位的預振鈴上限＝min(30 ms, 延遲)。
+- （軟性增益上限 soft_knee 已移除：與 Mac 版保護機制的「軟限幅」guard_soft 重複，保留原本的 guard_soft。）
+- **預留餘量計算方式** `headroom_mode`（原本＝原始峰值／建議＝ERB 平滑正增益第 95 百分位 +1 dB，DRCDesigner 式）。
+  ds.risk 永遠計算（不影響濾波器）：ERB 濾波器增益曲線、需要／建議衰減、sum|h| 最壞情況；濾波器頁「削波風險」檢視、分析報告文字。
+- **重採樣保持濾波器增益** `fix_resample`：roomcorr.resample_fir。原本 resample_poly 處理濾波器在 48→96 kHz 會 +6.0 dB、
+  24 kHz 以上被切掉（44.1→48 +0.74 dB）。用於匯出、預覽與 Profile.from_folder（切換時自動重載設定檔）。建議開啟。
+- 合成房間離線比較（4 點、混合相位）：短相位視窗讓 >2 ms 的預振鈴 100–400 Hz −29.5→−32.3 dB、1–4 kHz −51.5→−59.3 dB；
+  線性相位加頻率相依截斷 1–4 kHz 預振鈴 −40.7→−50.6 dB，但低頻 RMS 誤差 0.71→0.90 dB（截斷的代價）。
+
+## 濾波器頁「目前掛上去的濾波器」與自動最佳化防呆（2026-12-02）
+- 濾波器頁右下新卡片：顯示目前模式的已存檔設定檔（引擎載入的那組）——狀態（播放中／校正關閉／Bypass／試聽中）、
+  來源與存檔時間（設定檔資料夾 mounted.json；舊資料夾沒有時用 wav 檔時間、來源「未知」）、輸出、長度、取樣率、
+  中頻／最高增益、settings.json 的相位與上下限，以及 L/R 濾波器幅度（1/12 oct）。
+- 自動最佳化：結果直接覆蓋該模式設定檔，前一組不保留（export_current(replace=True)：寫完新檔後刪掉資料夾裡
+  其他 .wav／.bak／profile.json）。防呆：每按一次 _auto_req +1；計算中再按不會並行，正在算的那次結束後丟掉並以
+  最新設定重算，只套用最後一次請求的結果；計算期間切換模式或重新分析則捨棄結果。套用時 _design_gen +1，
+  之前啟動的一般設計結果（dworker）回來會被丟棄，不會蓋掉最佳化結果。

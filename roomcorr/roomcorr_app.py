@@ -328,6 +328,39 @@ class AdvancedDialog(QDialog):
         f.addRow("　提升的斜率上限", self.g_slope)
         f.addRow("", self.g_soft)
         f.addRow("", self.g_conf)
+        # ---- added features (defaults keep the original behaviour)
+        sep = QLabel("── 新增功能（預設關閉＝原本的演算法）──")
+        sep.setStyleSheet(f"color:{MUTED};")
+        f.addRow(sep)
+        self.strength = QComboBox()
+        for k in ("原本", "輕", "中", "強"):
+            self.strength.addItem(k)
+        self.strength.setCurrentText(s.get("strength", "原本"))
+        self.strength.setToolTip("DRC 式校正強度：同時設定幅度視窗、相位視窗與後振鈴截斷。\n"
+                                 "輕＝較短視窗、只修直達聲附近；強＝較長視窗、修到更多房間殘響。下面個別勾選的項目優先。")
+        f.addRow("校正強度", self.strength)
+        self.epw = QCheckBox("相位修正改用較短視窗（只修直達聲與早期反射的相位）")
+        self.epw.setChecked(bool(s.get("ep_window", False)))
+        self.epc = dsp(1, 30, s.get("ep_cycles", 4.0), " 週期", 0.5)
+        self.ept = dsp(5, 500, s.get("ep_tmax_ms", 30.0), " ms", 5)
+        f.addRow("", self.epw)
+        f.addRow("　相位視窗長度", self.epc)
+        f.addRow("　相位視窗上限", self.ept)
+        self.fdt = QCheckBox("頻率相依截斷（低頻長、高頻短；DRC 的 ISPE／RT）")
+        self.fdt.setChecked(bool(s.get("fd_trunc", False)))
+        self.fdpre = dsp(0.5, 50, s.get("fd_pre_cycles", 6.0), " 週期", 0.5)
+        self.fdpost = dsp(2, 200, s.get("fd_post_cycles", 15.0), " 週期", 1)
+        f.addRow("", self.fdt)
+        f.addRow("　預振鈴保留", self.fdpre)
+        f.addRow("　後振鈴保留", self.fdpost)
+        self.hmode = QComboBox()
+        self.hmode.addItem("原本（以最高峰值計算）", "原本")
+        self.hmode.addItem("建議（ERB 平滑第 95 百分位 + 1 dB）", "建議")
+        self.hmode.setCurrentIndex(max(self.hmode.findData(s.get("headroom_mode", "原本")), 0))
+        f.addRow("預留餘量的計算方式", self.hmode)
+        self.fixrs = QCheckBox("重採樣保持濾波器增益（修正升頻 +6 dB 並保留舊 Nyquist 以上頻段）")
+        self.fixrs.setChecked(bool(s.get("fix_resample", False)))
+        f.addRow("", self.fixrs)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
         f.addRow(ok)
@@ -341,7 +374,12 @@ class AdvancedDialog(QDialog):
                                   guard_pre_db=self.g_pre_db.value(), guard_bass=self.g_bass.isChecked(),
                                   guard_bass_hz=self.g_bass_hz.value(), guard_slope_on=self.g_slope_on.isChecked(),
                                   guard_slope=self.g_slope.value(), guard_soft=self.g_soft.isChecked(),
-                                  guard_confidence=self.g_conf.isChecked()))
+                                  guard_confidence=self.g_conf.isChecked(),
+                                  strength=self.strength.currentText(), ep_window=self.epw.isChecked(),
+                                  ep_cycles=self.epc.value(), ep_tmax_ms=self.ept.value(), fd_trunc=self.fdt.isChecked(),
+                                  fd_pre_cycles=self.fdpre.value(), fd_post_cycles=self.fdpost.value(),
+                                  headroom_mode=self.hmode.currentData(),
+                                  fix_resample=self.fixrs.isChecked()))
         super().accept()
 
 
@@ -664,8 +702,12 @@ class MainWindow(QMainWindow):
         self.schedule_design()
 
     def update_many(self, d):
+        rs = "fix_resample" in d and bool(d["fix_resample"]) != bool(self.cur.get("fix_resample", False))
         self.cur.update(d)
         self.save_cfg()
+        if rs:                                  # added: saved profiles are resampled on load, reload them
+            self.reload_profiles()
+            self.apply_selection()
         self.settingsChanged.emit()
         self.schedule_design()
 
@@ -764,7 +806,8 @@ class MainWindow(QMainWindow):
     def design_outputs(self, ds, fs_from, fs_to):
         """Engine output set for a design result: L/R own filters plus, for a MIMO design, the support path from the
         other source channel (input index 0 = L programme, 1 = R programme)."""
-        rs = lambda h: self._resample(np.asarray(h, float), fs_from, fs_to)
+        fx = bool(self.cur.get("fix_resample", False))
+        rs = lambda h: self._resample(np.asarray(h, float), fs_from, fs_to, fx)  # noqa: E731
         hx = getattr(ds, "hx", None) or {}
         outs = []
         for i, c in enumerate("LR"):
@@ -872,7 +915,7 @@ class MainWindow(QMainWindow):
             p = self.slot_folder(sid)
             if os.path.isdir(p):
                 try:
-                    self.profiles[sid] = Profile.from_folder(p, fs)
+                    self.profiles[sid] = Profile.from_folder(p, fs, bool(self.settings[sid].get("fix_resample", False)))
                 except Exception as e:  # noqa: BLE001
                     print("skip profile", name, e)
 
@@ -1181,18 +1224,24 @@ class MainWindow(QMainWindow):
             return
         p = A.params_from_settings(self.cur)
         an = self.analysis
+        gen = getattr(self, "_design_gen", 0)
         self.d_for = an
         self.dworker = Worker(lambda prog: an.design(p))
-        self.dworker.done.connect(self._design_done)
+        self.dworker.done.connect(lambda ds, g=gen: self._design_done(ds, g))
         self.dworker.failed.connect(self._design_failed)
         self.dworker.start()
 
-    def _design_done(self, ds):
+    def _design_done(self, ds, gen=None):
         self.dworker = None
         if self.analysis is not getattr(self, "d_for", None):   # designed for an analysis that has been replaced
             if self.analysis is not None:
                 self.run_design()
             return
+        if gen is not None and gen != getattr(self, "_design_gen", 0):
+            if self.d_dirty:                        # settings changed after the optimisation: recompute
+                self.d_dirty = False
+                self.run_design()
+            return                                  # started before the last auto-optimisation: stale
         self.design_result = ds
         self.designChanged.emit()
         if self.d_dirty:
@@ -1228,9 +1277,11 @@ class MainWindow(QMainWindow):
         return names
 
     @staticmethod
-    def _resample(h, fs_from, fs_to):
+    def _resample(h, fs_from, fs_to, fix=False):
         if fs_from == fs_to:
             return h
+        if fix:                                 # added: gain-preserving FIR resampling (see roomcorr.resample_fir)
+            return R.resample_fir(h, fs_from, fs_to)
         g = gcd(int(fs_from), int(fs_to))
         return signal.resample_poly(h, int(fs_to) // g, int(fs_from) // g)
 
@@ -1243,33 +1294,65 @@ class MainWindow(QMainWindow):
             self.run_analysis()
             self._auto_pending = True
             return
-        if self.aworker is not None or getattr(self, "oworker", None) is not None:
+        if self.aworker is not None:                # analysis still running: optimise right after it
+            self._auto_pending = True
+            self.status("分析中，完成後會自動最佳化")
             return
+        # 防呆：每按一次就是一個新請求；只有最後一次請求算出來的結果會被套用
+        self._auto_req = getattr(self, "_auto_req", 0) + 1
+        if getattr(self, "oworker", None) is not None:
+            self.status("自動最佳化重新開始：只會套用最後一次按下所算出的濾波器")
+            return                                  # the running job is discarded and restarted when it ends
+        self._start_auto()
+
+    def _start_auto(self):
+        req, slot = self._auto_req, self.slot
         an, s0 = self.analysis, dict(self.cur)
         cons = float(self.cfg.value("auto_conservative", 0.5))
         self.status("自動最佳化中…")
         self.oworker = Worker(lambda prog: A.auto_settings(an, s0, cons, prog))
         self.oworker.progress.connect(self.status)
-        self.oworker.done.connect(self._auto_done)
-        self.oworker.failed.connect(lambda m: (setattr(self, "oworker", None), QMessageBox.warning(self, "自動最佳化失敗", m)))
+        self.oworker.done.connect(lambda res, r=req, sl=slot, a=an: self._auto_done(res, r, sl, a))
+        self.oworker.failed.connect(lambda m, r=req, sl=slot, a=an: self._auto_failed(m, r, sl, a))
         self.oworker.start()
 
-    def _auto_done(self, res):
+    def _auto_stale(self, req, slot, an):
+        """True (and handled) when a finished job is not the latest request: restart or drop it."""
+        if slot != self.slot or an is not self.analysis:
+            self.status("模式或量測資料已變更，這次自動最佳化的結果已捨棄（請再按一次）")
+            return True
+        if req != getattr(self, "_auto_req", req):
+            self._start_auto()                      # newer press happened while computing: recompute, discard this one
+            return True
+        return False
+
+    def _auto_failed(self, msg, req, slot, an):
         self.oworker = None
+        if not self._auto_stale(req, slot, an):
+            QMessageBox.warning(self, "自動最佳化失敗", msg)
+
+    def _auto_done(self, res, req=None, slot=None, an=None):
+        self.oworker = None
+        if req is not None and self._auto_stale(req, slot, an):
+            return
         cand, lines, ds = res
         self.cur.update(cand)
         self.save_cfg()
+        # any design computed before this result is stale: drop it so it can't replace the optimised filter
+        self._design_gen = getattr(self, "_design_gen", 0) + 1
+        self.design_timer.stop()
+        self.d_dirty = False
         self.design_result = ds
         self.settingsChanged.emit()
         self.designChanged.emit()
-        self.export_current(quiet=True)
+        self.export_current(quiet=True, replace=True, source="自動最佳化")
         self.set_enabled(True)
         self.goto("analysis")
         QMessageBox.information(self, "自動最佳化完成",
                                 "\n".join(lines) + f"\n\n濾波器已存入「{self.slot_name()}」並開啟校正。"
                                 "可到「分析」頁比較曲線，或用 REW 重新量測驗證。")
 
-    def export_current(self, quiet=False):
+    def export_current(self, quiet=False, replace=False, source="匯出"):
         ds, an = self.design_result, self.analysis
         if ds is None or an is None:
             QMessageBox.information(self, "還沒有濾波器", "請先完成量測與分析。")
@@ -1319,10 +1402,12 @@ class MainWindow(QMainWindow):
                 txt += "\n\n⚠ 以下檔案已存在，會被覆蓋：\n" + "\n".join(exist)
             if QMessageBox.question(self, "確認儲存", txt) != QMessageBox.Yes:
                 return
+        t_write = time.time() - 1.0
         try:
             os.makedirs(folder, exist_ok=True)
             for n, h in files.items():
-                wavfile.write(os.path.join(folder, n), out_fs, self._resample(np.asarray(h, float), an.fs, out_fs).astype(np.float32))
+                wavfile.write(os.path.join(folder, n), out_fs, self._resample(np.asarray(h, float), an.fs, out_fs,
+                                                                             bool(s.get("fix_resample", False))).astype(np.float32))
             sf = self.slot_folder()
             if outs:
                 D.save_multi_profile(sf, an.fs, outs)
@@ -1335,6 +1420,14 @@ class MainWindow(QMainWindow):
                     os.remove(pj)
             with open(os.path.join(sf, "settings.json"), "w") as fh:
                 json.dump(self.cur, fh, ensure_ascii=False, indent=1)
+            with open(os.path.join(sf, "mounted.json"), "w") as fh:
+                json.dump(dict(source=source, time=time.strftime("%Y-%m-%d %H:%M:%S"), fs=int(an.fs)), fh,
+                          ensure_ascii=False, indent=1)
+            if replace:                             # 直接覆蓋：前一組濾波器（舊的多輸出檔、.bak）不保留
+                for fn in os.listdir(sf):           # anything this export did not just write is the previous set
+                    fp = os.path.join(sf, fn)
+                    if (fn.endswith((".wav", ".bak")) or fn == "profile.json") and os.path.getmtime(fp) < t_write:
+                        os.remove(fp)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "儲存失敗", str(e))
             return

@@ -62,12 +62,16 @@ class Profile:
         self.match = float(np.clip(1.0 / self.mid_gain, 0.25, 4.0))                  # legacy (no longer applied)
         self.peak_gain = max(pk) if pk else 1.0
         self.has_subs = any(o["channel"] > 1 for o in outputs)
+        self.latency = filter_latency(outputs)        # samples; the bypass path is delayed by this much
 
     @classmethod
-    def from_folder(cls, folder, stream_fs):
+    def from_folder(cls, folder, stream_fs, fix_resample=False):
         def load(p):
             fs, h = read_wav_mono(p)
             if fs != stream_fs:
+                if fix_resample:              # added: keep the filter's gain and pass the band above the old Nyquist
+                    import roomcorr as R
+                    return R.resample_fir(h, fs, stream_fs)
                 fr = Fraction(stream_fs, fs).limit_denominator(1000)
                 h = signal.resample_poly(h, fr.numerator, fr.denominator)
             return h
@@ -86,6 +90,22 @@ class Profile:
             return cls(name, None, None, stream_fs, outputs=outs)
         lp, rp = find_filter_files(folder)
         return cls(name, load(lp), load(rp), stream_fs)
+
+
+def filter_latency(outputs):
+    """Bulk delay (samples) of the mains filters: the position of the impulse-response peak, e.g. the
+    modelling delay of a mixed-phase filter or taps/2 for linear phase.  The smallest main channel is used
+    so an intentional L/R alignment delay stays part of the correction instead of being copied to bypass."""
+    lat = []
+    for o in outputs:
+        if o["channel"] > 1 or not o["paths"]:
+            continue
+        n = max(len(h) for _, h, _ in o["paths"])
+        hs = np.zeros(n)
+        for _, h, g in o["paths"]:
+            hs[:len(h)] += np.asarray(h, float) * g
+        lat.append(int(np.argmax(np.abs(hs))))
+    return min(lat) if lat else 0
 
 
 # ------------------------------------------------------------------ convolution
@@ -107,6 +127,14 @@ class MatrixConv:
         self.prev = np.zeros((n_in, B))
         self.idx = 0
         self.ar = np.arange(self.Pmax)
+        self.fed = -2               # engine block number of the last process() call
+        self.last = None            # its output (reused when the same block asks twice)
+
+    def reset(self):
+        """Forget the input history (used when the convolver was idle, so stale input never resurfaces)."""
+        self.fdl[:] = 0
+        self.prev[:] = 0
+        self.idx = 0
 
     def process(self, x):
         """x: (B, n_in) -> (B, n_out)."""
@@ -141,6 +169,13 @@ class Engine:
         self._fade_pos = 0
         self._g_prev = 1.0
         self.fade_len = int(0.08 * self.fs)
+        self.max_delay_s = 2.0      # longest filter latency the bypass path can match
+        self._n = 0                 # audio block counter
+        self._alloc_ring()
+
+    def _alloc_ring(self):
+        self._ring = np.zeros((int(self.max_delay_s * self.fs) + 2 * self.B, 2))
+        self._wpos = 0
 
     # ---- control (GUI thread)
     def configure(self, fs, block, n_out=2):
@@ -148,6 +183,7 @@ class Engine:
         self.fade_len = max(int(0.08 * fs), block)
         self._convs.clear()
         self.peak = np.zeros(self.n_out)
+        self._alloc_ring()
 
     def prepare(self, prof):
         if prof is not None and id(prof) not in self._convs:
@@ -173,31 +209,61 @@ class Engine:
     def bypass_gain_db(self):
         return 20 * np.log10(max(self.bypass_gain(), 1e-6))
 
+    def bypass_delay(self):
+        """Samples the bypass path is delayed by, so A/B switching keeps the same timing as the filter."""
+        d = getattr(self._ref, "latency", 0) if self._ref is not None else 0
+        return int(min(max(d, 0), len(self._ring) - 2 * self.B))
+
     @property
     def active(self):
         return self._cur
 
     # ---- audio thread
-    def _render(self, slot, x):
+    def _push(self, x):
+        R = len(self._ring)
+        self._ring[(self._wpos + np.arange(len(x))) % R] = x[:, :2]
+        self._wpos = (self._wpos + len(x)) % R
+
+    def _delayed(self, n, d):
+        """The n samples just pushed, delayed by d samples."""
+        R = len(self._ring)
+        return self._ring[(self._wpos - n - d + np.arange(n)) % R]
+
+    def _conv(self, mc, x):
+        """Run a convolver for this block (once); reset it first if it skipped blocks."""
+        if mc.fed == self._n:
+            return mc.last
+        if mc.fed != self._n - 1:
+            mc.reset()
+        mc.last = mc.process(x)
+        mc.fed = self._n
+        return mc.last
+
+    def _render(self, slot, x, dry):
         out = np.zeros((len(x), self.n_out))
-        if slot is None:
-            out[:, :2] = x * self.bypass_gain()
-            return out
-        mc = self._convs.get(id(slot))
+        mc = None if slot is None else self._convs.get(id(slot))
         if mc is None:
-            out[:, :2] = x * self.bypass_gain()
+            out[:, :2] = dry * self.bypass_gain()
             return out
-        y = mc.process(x)
+        y = self._conv(mc, x)
         out[:, :min(y.shape[1], self.n_out)] = y[:, :self.n_out]
         return out
 
     def process_block(self, x):
+        self._n += 1
         want = self._want
         if want is not self._cur:
             self._from, self._cur, self._fade_pos = self._cur, want, 0
-        y = self._render(self._cur, x)
+        self._push(x)
+        dry = self._delayed(len(x), self.bypass_delay())
+        # Keep the reference filter running while bypassed, so switching back is seamless.
+        if self._cur is None and self._ref is not None:
+            mc = self._convs.get(id(self._ref))
+            if mc is not None:
+                self._conv(mc, x)
+        y = self._render(self._cur, x, dry)
         if self._from is not False:
-            yo = self._render(self._from, x)
+            yo = self._render(self._from, x, dry)
             w = np.clip((self._fade_pos + np.arange(len(x))) / self.fade_len, 0, 1)[:, None]
             y = yo * (1 - w) + y * w
             self._fade_pos += len(x)
