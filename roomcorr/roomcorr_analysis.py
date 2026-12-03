@@ -6,6 +6,7 @@ from scipy import signal
 from scipy.fft import rfft, rfftfreq
 
 import roomcorr as R
+import roomcorr_modal as MO
 
 TINY = 1e-12
 
@@ -30,7 +31,23 @@ SLOTS = [("std", "標準"), ("night", "夜間"), ("movie", "電影")]
 BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.0, fmin=25.0, points=None,
                      phase="mixed", taps=16384, out_fs=48000, smooth=1 / 6, max_boost=6.0, max_cut=15.0,
                      mimo=False, decay=False, limit_boost=True, delay_ms=30.0, phase_fmax=400.0, dip=10.0,
-                     pre_ms=30.0, align=False, headroom=1.0, keep_bass=False)
+                     pre_ms=30.0, align=False, headroom=1.0, keep_bass=False, mimo_fmax=150.0, mimo_support=1.0,
+                     mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0,
+                     guard_pre=False, guard_pre_db=-30.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
+                     guard_slope=24.0, guard_soft=False, guard_confidence=False,
+                     # ---- DRC-inspired features (all default to "off" = original behaviour)
+                     strength="原本", ep_window=False, ep_cycles=4.0, ep_tmax_ms=30.0,
+                     fd_trunc=False, fd_pre_cycles=6.0, fd_post_cycles=15.0,
+                     headroom_mode="原本", fix_resample=False)
+
+# 校正強度（DRC minimal/soft/normal/strong 的概念：時間視窗長度決定校正看到多少房間殘響）
+#   mag = 幅度用的頻率相依視窗 (cycles, tmax s)；ep = 相位用的較短視窗 (cycles, tmax s)；post = 濾波器後振鈴截斷 (cycles)
+STRENGTHS = {
+    "輕": dict(mag=(10.0, 0.4), ep=(3.0, 0.02), post=10.0),
+    "中": dict(mag=(15.0, 0.5), ep=(4.0, 0.03), post=15.0),
+    "強": dict(mag=(20.0, 0.8), ep=(5.0, 0.045), post=20.0),
+}
+
 SLOT_DEFAULTS = {"std": {}, "night": dict(preset="自訂", bass=-3.0, knee=100.0, tilt=-1.0),
                  "movie": dict(preset="低頻增強")}
 
@@ -63,7 +80,31 @@ def params_from_settings(s):
                        pre_ms=float(s["pre_ms"]) if s["pre_ms"] < s["delay_ms"] else None,
                        time_align=bool(s["align"]), target_points=target_points_from(s),
                        smooth_oct=float(s["smooth"]), decay_control=bool(s["decay"]), mimo=bool(s["mimo"]),
-                       keep_bass=bool(s.get("keep_bass", False)))
+                       keep_bass=bool(s.get("keep_bass", False)), mimo_fmax=float(s.get("mimo_fmax", 150.0)),
+                       mimo_support=float(s.get("mimo_support", 1.0)),
+                       mimo_phase=1.0 if s.get("mimo_mode", "space") == "decay" else 0.0,
+                       modal=bool(s.get("modal", False)), modal_t60=float(s.get("modal_t60", 0.0)),
+                       modal_fmax=float(s.get("modal_fmax", 200.0)),
+                       guard_pre=bool(s.get("guard_pre", False)), guard_pre_db=float(s.get("guard_pre_db", -30.0)),
+                       guard_bass=bool(s.get("guard_bass", False)), guard_bass_hz=float(s.get("guard_bass_hz", 0.0)),
+                       guard_slope_on=bool(s.get("guard_slope_on", False)), guard_slope=float(s.get("guard_slope", 24.0)),
+                       guard_soft=bool(s.get("guard_soft", False)),
+                       guard_confidence=bool(s.get("guard_confidence", False)), **_extra_params(s))
+
+
+def _extra_params(s):
+    """Parameters of the added features.  With every new setting at its default this returns 'off' values,
+    so designs are identical to the original algorithm."""
+    st = STRENGTHS.get(s.get("strength", "原本"))
+    mag = st["mag"] if st else None
+    ep = st["ep"] if st else None
+    post = st["post"] if st else None
+    pre = None
+    if s.get("ep_window"):                               # explicit settings win over the strength preset
+        ep = (float(s.get("ep_cycles", 4.0)), float(s.get("ep_tmax_ms", 30.0)) / 1000.0)
+    if s.get("fd_trunc"):
+        pre, post = float(s.get("fd_pre_cycles", 6.0)), float(s.get("fd_post_cycles", 15.0))
+    return dict(mag_window=mag, ep_window=ep, fd_pre_cycles=pre, fd_post_cycles=post, headroom_mode=s.get("headroom_mode", "原本"))
 
 
 def rt60(ir, fs):
@@ -105,10 +146,56 @@ class Analysis:
             d["pos"] = pos
             self.data[ch] = d
         self.common = float(np.mean([self.data[c]["ref"] for c in "LR"]))
+        if progress:
+            progress("偵測房間模態…")
+        self._detect_modes()
         self.w = R.smooth_width(self.f)
         self.ix = np.unique(np.geomspace(2, len(self.f) - 1, 1200).astype(int))
+        self._win_cache = {}
         self._center()
         self.report = self._report()
+
+    def data_for(self, cycles, tmax):
+        """Per-channel analysis data (like self.data) with another frequency-dependent window; cached."""
+        key = (round(float(cycles), 4), round(float(tmax), 5))
+        if key == (round(float(self.base.cycles), 4), round(float(self.base.tmax), 5)):
+            return self.data
+        if key not in self._win_cache:
+            a = make_params(cycles=float(cycles), tmax=float(tmax))
+            out = {}
+            for ch in ("L", "R"):
+                pos = sorted(self.meas[ch])
+                f, Hs = R.analyse([self.meas[ch][q] for q in pos], self.fs, self.nfft, a, self.cal)
+                d = R.prep(f, Hs, self.base)
+                d["pos"] = pos
+                out[ch] = d
+            self._win_cache[key] = out
+        return self._win_cache[key]
+
+    def clip_risk(self, Ft, scale, Fx=None):
+        """DRCDesigner-style DAC clip risk: ERB-smoothed filter gain (dB, after scaling) per channel,
+        required pre-attenuation (its maximum above 0 dB), recommended one (95th percentile of the positive part
+        + 1 dB, never more than required) and the absolute worst case for any signal (sum |h|)."""
+        f = self.f
+        band = (f >= 20) & (f <= 20000)
+        out = dict(curve={}, required=0.0, recommended=0.0)
+        req, rec = 0.0, 0.0
+        for ch in "LR":
+            oth = "R" if ch == "L" else "L"
+            G2 = np.abs(Ft[ch]) ** 2
+            if Fx and (oth + ch) in Fx:          # MIMO support path into this speaker: worst of own / own + cross
+                G2 = np.maximum(G2, np.abs(Ft[ch] + Fx[oth + ch]) ** 2)
+            g = 10 * np.log10(R.erb_smooth(f, G2 * scale ** 2) + TINY)
+            out["curve"][ch] = g
+            gb = g[band]
+            mx = max(0.0, float(gb.max()))
+            pos = np.sort(gb[gb > 0])
+            p95 = float(pos[int(round(0.95 * (len(pos) - 1)))]) if len(pos) else 0.0
+            req = max(req, mx)
+            rec = max(rec, p95 + 1.0 if len(pos) else 0.0)
+        out["required"] = req
+        out["recommended"] = max(0.0, min(req, rec))
+        return out
 
     # ---- complex spectra per position with preserved L/R timing
     def _center(self):
@@ -135,6 +222,31 @@ class Analysis:
 
     def sm(self, H):
         return 10 * np.log10(R.oct_smooth(np.abs(H) ** 2, self.w) + TINY)
+
+    # ---- room modes (shared by every speaker; used by modal EQ and the report)
+    def _detect_modes(self, fmax=200.0):
+        irs = {f"{c}{p}": np.asarray(self.meas[c][p], float) for c in "LR" for p in sorted(self.meas[c])}
+        try:
+            self.modes = MO.detect_modes(irs, self.fs, fmax=fmax)        # shared by both speakers: the report
+            self.mid_t60 = MO.mid_decay(irs, self.fs)
+            # per speaker (seen at half of its own positions): what that speaker's modal EQ may use.  Every section
+            # is verified against the measurements in plan(), so a looser detection here is safe.
+            self.modes_ch = {c: MO.detect_modes({k: v for k, v in irs.items() if k.startswith(c)}, self.fs, fmax=fmax,
+                                                min_count=1) for c in "LR"}
+        except Exception as e:  # noqa: BLE001  (never let mode detection break the analysis)
+            print("mode detection failed:", e)
+            self.modes, self.mid_t60, self.modes_ch = [], float("nan"), {"L": [], "R": []}
+
+    def modal_sections(self, p, ch):
+        """Modal EQ sections for one speaker under parameters p: (sections, used, target_t60)."""
+        tgt = float(getattr(p, "modal_t60", 0.0) or 0.0)
+        if tgt <= 0:
+            tgt = float(np.clip(self.mid_t60 if np.isfinite(self.mid_t60) else 0.3, 0.2, 0.5))
+        fmax = float(getattr(p, "modal_fmax", 200.0))
+        modes = [m for m in self.modes_ch.get(ch, []) if p.fmin * 0.8 <= m["f"] <= fmax]
+        irs = {f"{ch}{q}": np.asarray(self.meas[ch][q], float) for q in sorted(self.meas[ch])}
+        secs, used = MO.plan(modes, self.fs, ch, tgt, irs=irs)
+        return secs, used, tgt
 
     # ---- static report (independent of target)
     def _report(self):
@@ -182,6 +294,11 @@ class Analysis:
                            ("500 Hz", rt60_band(ir, fs, 500)), ("2 kHz", rt60_band(ir, fs, 2000))):
                 parts.append(f"{lab} {v:.2f} s" if v else f"{lab} 無法估計")
             out.append("殘響時間 RT60（粗估）：" + "；".join(parts))
+        if self.modes:
+            out.append("房間模態（各量測共同的低頻共振，T60＝該頻率的餘音時間）："
+                       + "、".join(f"{m['f']:.1f} Hz（{m['t60']:.2f} s）"
+                                  for m in sorted(sorted(self.modes, key=lambda m: -m["t60"])[:10], key=lambda m: m["f"]))
+                       + (f"；中頻 250 Hz–1 kHz 的正常餘音約 {self.mid_t60:.2f} s" if np.isfinite(self.mid_t60) else ""))
             if "HB" in self.center:
                 c = self.center
                 band = (f >= 30) & (f <= 5000)
@@ -191,65 +308,188 @@ class Analysis:
         return out
 
     # ---- filter design for the current target / parameters
-    def _mimo(self, p, hs):
-        """MIMO joint correction below ~300 Hz: both speakers solved together over all positions (least squares)."""
+    def _mimo(self, p, hs, info):
+        """MIMO joint correction with support loudspeakers (Dirac ART style), below p.mimo_fmax (default 150 Hz).
+
+        For each source channel (L programme, R programme) the primary speaker keeps its SISO room-correction
+        filter and the *other* speaker gets a support filter.  Both are solved together, per frequency bin, by least
+        squares over every position where L and R were measured:
+
+            sum_m | H_m,p (F_p + w dP) + H_m,s (w S) - D_m |^2  + beta |dP|^2 + (beta + mu) |S|^2
+
+        H_m,p / H_m,s: measured responses of the primary / support speaker at position m (same time origin),
+        F_p: SISO filter, D_m: the target magnitude with the phase of the primary's own direct sound at that
+        position (so stereo timing is kept and the support only cancels what the room adds), w: band weight that
+        fades the whole MIMO contribution out above mimo_fmax.  mu grows as mimo_support shrinks (0..1).
+        p.mimo_phase (from the mimo_mode setting): 0 = "space" - the target keeps the phase the SISO filter already
+        produces, so the support only evens out the level between positions (safe, small headroom cost);
+        1 = "decay" - the target has the primary's direct-sound phase, so the support also cancels the room's
+        modal decay (Dirac ART behaviour; costs more headroom and may leave common dips deeper).
+        Returns (filters per channel, cross filters {"LR": source L -> speaker R, "RL": ...}, used)."""
         prs = [self.pairs[k] for k in sorted(self.pairs)]
         if len(prs) < 2:
-            return hs, False
+            return hs, {}, False
         fs, f, nfft = self.fs, self.f, self.nfft
-        fm = min(float(p.fmax), 300.0)
-        k1 = int(np.searchsorted(f, fm * 1.7)) + 1
+        fm = float(np.clip(getattr(p, "mimo_fmax", 150.0), 40.0, min(float(p.fmax), 300.0)))
+        k1 = int(np.searchsorted(f, fm * 2.0)) + 1
         fk = f[:k1]
-        H = np.stack([[q["HL"][:k1], q["HR"][:k1]] for q in prs])                  # M, 2, K
-        lat = (p.taps // 2 / fs) if getattr(p, "phase_mode", "mixed") == "linear" else p.delay_ms * 1e-3
-        amp = 2 * 10 ** ((self.common + R.target_db(fk, p)) / 20)
-        D = np.tile(amp[None, :] * np.exp(-2j * np.pi * fk[None, :] * (prs[0]["tau"] + lat)), (len(prs), 1))
-        Hk = np.moveaxis(H, 2, 0)
-        Hh = np.conj(np.swapaxes(Hk, 1, 2))
-        A = Hh @ Hk + (0.05 * np.mean(np.abs(Hk) ** 2, axis=(1, 2)))[:, None, None] * np.eye(2)
-        W = np.linalg.solve(A, Hh @ D.T[:, :, None])[:, :, 0]                      # K, 2
         w = R.band_weight(fk, p.fmin, fm, 0.5, 0.75)
-        out = {}
-        for j, ch in enumerate("LR"):
-            Fs = rfft(hs[ch], nfft)
-            ref = np.median(np.abs(Fs[:k1][(fk >= p.fmin) & (fk <= fm)]))
-            Wj = W[:, j] * np.minimum(1.0, 10 ** ((p.max_boost + 3) / 20) * ref / (np.abs(W[:, j]) + TINY))
-            Fn = Fs.copy()
-            Fn[:k1] = w * Wj + (1 - w) * Fs[:k1]
-            h = np.fft.irfft(Fn, nfft)[:p.taps]
+        lat = (p.taps // 2 / fs) if getattr(p, "phase_mode", "mixed") == "linear" else p.delay_ms * 1e-3
+        strength = float(np.clip(getattr(p, "mimo_support", 1.0), 0.0, 1.0))
+        H = {c: np.stack([q["H" + c][:k1] for q in prs]) for c in "LR"}              # M x K
+        F = {c: rfft(hs[c], nfft) for c in "LR"}
+        energy = np.mean(np.abs(H["L"]) ** 2 + np.abs(H["R"]) ** 2, axis=0) / 2 + TINY
+        beta = float(getattr(p, "mimo_beta", 0.05)) * energy
+        mu = beta * 20.0 * ((1.0 - strength) / max(strength, 0.05)) ** 2 if strength < 1.0 else 0.0
+        if strength <= 0.0:
+            mu = beta * 1e6
+        band = (fk >= p.fmin) & (fk <= fm)
+        mid = (f >= 300) & (f <= 3000)
+        out_h, out_x = {}, {}
+        for src in "LR":
+            oth = "R" if src == "L" else "L"
+            Fp = F[src][:k1]
+            own = H[src] * Fp[None, :]                                           # what the SISO filter achieves
+            # direct-sound arrival of the primary speaker at each position (inside the pair window)
+            tau = np.array([q["tau"] + max(0, (-q["dT"] if src == "L" else q["dT"])) / fs for q in prs])
+            # target magnitude: the curve target, but never more than ~3 dB above what the SISO design already
+            # reaches on average (dips it chose not to fill stay unfilled; per-position nulls can still be filled)
+            avg_db = 10 * np.log10(R.oct_smooth(np.mean(np.abs(own) ** 2, axis=0), 1 / 6) + TINY)
+            amp = 10 ** (np.minimum(info[src]["tgt"][:k1], avg_db + 3.0) / 20)
+            # target phase: the primary's own direct sound inside the MIMO band, blending into the phase the SISO
+            # filter already produces where the band fades out (no complex blend of two unrelated solutions)
+            u_direct = np.exp(-2j * np.pi * fk[None, :] * (tau[:, None] + lat))
+            u_own = own / (np.abs(own) + TINY)
+            rho = float(np.clip(getattr(p, "mimo_phase", 1.0), 0.0, 1.0))   # 1 = direct-sound phase (decay control)
+            u = (w * rho)[None, :] * u_direct + (1 - w * rho)[None, :] * u_own
+            u = u / (np.abs(u) + TINY)
+            D = amp[None, :] * u
+            resid = D - own
+            Ap, As = w[None, :] * H[src], w[None, :] * H[oth]
+            a11_0 = np.sum(np.abs(Ap) ** 2, axis=0)
+            a22_0 = np.sum(np.abs(As) ** 2, axis=0)
+            a12 = np.sum(np.conj(Ap) * As, axis=0)
+            b1 = np.sum(np.conj(Ap) * resid, axis=0)
+            b2 = np.sum(np.conj(As) * resid, axis=0)
+            # gain limits relative to the SISO filter: primary up to 2 dB over its own peak, support up to that peak.
+            # Instead of clipping the solution (which breaks the cancellation pattern), the regularisation of a bin
+            # is raised until its solution respects the limits, so it shrinks smoothly back towards the SISO filter.
+            g_mid = float(np.median(np.abs(F[src][mid]))) + TINY
+            pk = max(float(np.abs(Fp[band]).max()) if band.any() else g_mid, g_mid * 10 ** (p.max_boost / 20))
+            lim_p, lim_s = pk * 10 ** (2.0 / 20), pk
+            prim_pen = 0.0 if getattr(p, "mimo_primary", True) else beta * 1e6
+            scale_k = np.ones(k1)
+            for _ in range(24):
+                a11 = a11_0 + beta * scale_k + prim_pen
+                a22 = a22_0 + (beta + mu) * scale_k
+                det = a11 * a22 - np.abs(a12) ** 2 + TINY
+                dP = (a22 * b1 - a12 * b2) / det
+                S = (a11 * b2 - np.conj(a12) * b1) / det
+                Wp, Ws = Fp + w * dP, w * S
+                bad = (np.abs(Wp) > lim_p) | (np.abs(Ws) > lim_s)
+                if not bad.any():
+                    break
+                scale_k = np.where(bad, scale_k * 2.0, scale_k)
+            Wp = Wp * np.minimum(1.0, lim_p / (np.abs(Wp) + TINY))        # safety only; normally inactive now
+            Ws = Ws * np.minimum(1.0, lim_s / (np.abs(Ws) + TINY))
             k = p.taps // 5
-            h[-k:] *= 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
-            out[ch] = h
-        return out, True
+            fade = 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
+            Fn = F[src].copy()
+            Fn[:k1] = Wp
+            h = np.fft.irfft(Fn, nfft)[:p.taps]
+            h[-k:] *= fade
+            out_h[src] = h
+            Fx = np.zeros_like(Fn)
+            Fx[:k1] = Ws
+            hx = np.fft.irfft(Fx, nfft)[:p.taps]
+            hx[-k:] *= fade
+            out_x[src + oth] = hx
+        self.mimo_band = (float(p.fmin), fm)
+        return out_h, out_x, True
+
+    def _achieved(self, pos, Ft, Fx):
+        """Complex response at one measured position for source L, source R and L+R programme (all paths)."""
+        q = self.pairs.get(pos)
+        if q is None:
+            return None
+        xLR = Fx.get("LR", 0.0)
+        xRL = Fx.get("RL", 0.0)
+        aL = q["HL"] * Ft["L"] + q["HR"] * xLR
+        aR = q["HR"] * Ft["R"] + q["HL"] * xRL
+        return {"L": aL, "R": aR, "LR": aL + aR}
+
+    @staticmethod
+    def _band_stats(f, w, before, after, tgt, lo, hi):
+        """Same numbers as roomcorr.band_report, from per-position complex spectra (M x K) before/after."""
+        sel = (f >= lo) & (f <= hi)
+
+        def stat(Hs):
+            db = np.array([10 * np.log10(R.oct_smooth(np.abs(H) ** 2, w) + TINY) for H in Hs])
+            avg = 10 * np.log10(R.oct_smooth(np.mean(np.abs(Hs) ** 2, axis=0), w) + TINY)
+            e_avg = np.sqrt(np.mean((avg - tgt)[sel] ** 2))
+            e_pos = np.mean([np.sqrt(np.mean((x - tgt)[sel] ** 2)) for x in db])
+            return e_avg, e_pos
+        return stat(before), stat(after)
 
     def curves_for(self, ds, kind, pos):
         """(before, after) in dB relative to the mid-band level for one cell of the measurement matrix."""
         f = self.f
+        Fx = getattr(ds, "Fx", {}) or {}
         if kind in ("L", "R"):
             d = self.data[kind]
             if pos not in d["pos"]:
                 return None
             H = d["Hs"][d["pos"].index(pos)]
-            b, a = self.sm(H), self.sm(H * ds.Ft[kind])
+            b = self.sm(H)
+            ach = self._achieved(pos, ds.Ft, Fx) if Fx else None
+            a = self.sm(ach[kind]) if ach is not None else self.sm(H * ds.Ft[kind])
             ref = self.common
         else:
             q = self.pairs.get(pos)
             if q is None:
                 return None
             b = self.sm(q["HB"] if "HB" in q else q["HL"] + q["HR"])
-            a = self.sm(q["HL"] * ds.Ft["L"] + q["HR"] * ds.Ft["R"])
+            a = self.sm(self._achieved(pos, ds.Ft, Fx)["LR"])
             ref = float(b[(f >= 300) & (f <= 3000)].mean())
             a = a - float(a[(f >= 300) & (f <= 3000)].mean()) + 0.0
         return b - ref, a - ref if kind in ("L", "R") else a
 
     def design(self, p):
         fs, f, nfft = self.fs, self.f, self.nfft
-        hs, info, Ft = {}, {}, {}
+        hs, info, Ft, hx, Fx = {}, {}, {}, {}, {}
+        modal_used = {}
+        mw, ew = getattr(p, "mag_window", None), getattr(p, "ep_window", None)
+        data = self.data_for(*mw) if mw else self.data
+        common = float(np.mean([data[c]["ref"] for c in "LR"])) if mw else self.common
         for ch in "LR":
-            hs[ch], info[ch] = R.design_filter(f, self.data[ch], fs, nfft, p, self.common)
+            d = data[ch]
+            if ew:                                   # DRC-style: excess phase from a shorter window than the magnitude
+                de = self.data_for(*ew)[ch]
+                d = dict(d, Hv=de["Hv"], coh=de["coh"])
+            secs = []
+            if getattr(p, "modal", False) and self.modes_ch.get(ch):
+                secs, used, tgt = self.modal_sections(p, ch)
+                if secs:
+                    modal_used[ch] = dict(modes=used, target=tgt)
+            if secs:
+                # design the magnitude / phase correction on the response *after* modal EQ, so the two do not
+                # both cut the same peak; the final filter is the cascade of both
+                Mf = MO.response(secs, f, fs)
+                d2 = R.prep(f, d["Hs"] * Mf[None, :], self.base)
+                d2["pos"] = d["pos"]
+                if ew:
+                    de = self.data_for(*ew)[ch]
+                    d2["Hv"], d2["coh"] = de["Hv"] * Mf, de["coh"]
+                h, info[ch] = R.design_filter(f, d2, fs, nfft, p, common)
+                h = np.fft.irfft(rfft(h, nfft) * Mf, nfft)[:p.taps]
+                k = p.taps // 5
+                h[-k:] *= 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
+                hs[ch] = h
+            else:
+                hs[ch], info[ch] = R.design_filter(f, d, fs, nfft, p, common)
         mimo_used = False
         if getattr(p, "mimo", False):
-            hs, mimo_used = self._mimo(p, hs)
+            hs, hx, mimo_used = self._mimo(p, hs, info)
         shift = {"L": 0, "R": 0}
         if p.time_align and self.center:
             dT = self.center["dT"]
@@ -261,30 +501,102 @@ class Analysis:
             if shift[ch]:
                 hs[ch] = np.concatenate([np.zeros(shift[ch]), hs[ch]])[:p.taps]
             Ft[ch] = rfft(hs[ch], nfft)
+        for key in list(hx):                     # cross filters carry the time alignment of their *source* channel
+            if shift[key[0]]:
+                hx[key] = np.concatenate([np.zeros(shift[key[0]]), hx[key]])[:p.taps]
+            Fx[key] = rfft(hx[key], nfft)
         band = (f >= 20) & (f <= 20000)
-        gmax = max(np.abs(Ft[c][band]).max() for c in "LR")
+        peak = {}
+        for ch in "LR":                          # per speaker output: own path alone, or own + cross path for mono content
+            oth = "R" if ch == "L" else "L"
+            x = Fx[oth + ch][band] if (oth + ch) in Fx else 0.0
+            peak[ch] = np.maximum(np.abs(Ft[ch][band]), np.abs(Ft[ch][band] + x))
+        gmax = max(float(peak[c].max()) for c in "LR")
         scale = min(1.0, 10 ** (-p.headroom / 20) / gmax)
+        risk0 = self.clip_risk(Ft, 1.0, Fx)
+        if getattr(p, "headroom_mode", "原本") == "建議":   # DRCDesigner recommended pre-attenuation instead of the raw peak
+            scale = min(1.0, 10 ** (-(risk0["recommended"] + p.headroom) / 20))
+        risk = self.clip_risk(Ft, scale, Fx)
+        risk["unscaled_required"], risk["unscaled_recommended"] = risk0["required"], risk0["recommended"]
+        risk["raw_peak_db"] = 20 * np.log10(gmax + TINY)
+        risk["l1_db"] = {c: 20 * np.log10((np.sum(np.abs(hs[c])) + sum(np.sum(np.abs(v)) for k, v in hx.items()
+                                                                        if k[1] == c)) * scale + TINY) for c in "LR"}
         tgt_rel = R.target_db(f, p)
         per = {}
+        prs = sorted(self.pairs)
         for ch in "LR":
-            d = self.data[ch]
-            after = 10 * np.log10(R.oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * np.abs(Ft[ch]) ** 2, d["w"]) + TINY)
-            per[ch] = dict(before=d["M"] - self.common, after=after - self.common,
-                           stats_lo=R.band_report(f, d, Ft[ch], info[ch]["tgt"], p.fmin, 300),
-                           stats_hi=R.band_report(f, d, Ft[ch], info[ch]["tgt"], 300, p.fmax),
-                           loss=info[ch]["loss"])
+            d = data[ch]
+            if mimo_used and prs:
+                before = np.stack([self.pairs[q]["H" + ch] for q in prs])
+                after_c = np.stack([self._achieved(q, Ft, Fx)[ch] for q in prs])
+                after = 10 * np.log10(R.oct_smooth(np.mean(np.abs(after_c) ** 2, axis=0), d["w"]) + TINY)
+                st_lo = self._band_stats(f, d["w"], before, after_c, info[ch]["tgt"], p.fmin, 300)
+                st_hi = self._band_stats(f, d["w"], before, after_c, info[ch]["tgt"], 300, p.fmax)
+            else:
+                after = 10 * np.log10(R.oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * np.abs(Ft[ch]) ** 2, d["w"]) + TINY)
+                st_lo = R.band_report(f, d, Ft[ch], info[ch]["tgt"], p.fmin, 300)
+                st_hi = R.band_report(f, d, Ft[ch], info[ch]["tgt"], 300, p.fmax)
+            per[ch] = dict(before=d["M"] - common, after=after - common,
+                           stats_lo=st_lo, stats_hi=st_hi, loss=info[ch]["loss"])
         comb = None
         if self.center:
             c = self.center
             before = self.sm(c["HL"] + c["HR"])
             sel = (f >= p.ref_band[0]) & (f <= p.ref_band[1])
             ref_c = float(before[sel].mean())
-            comb = dict(before=before - ref_c, after=self.sm(c["HL"] * Ft["L"] + c["HR"] * Ft["R"]) - ref_c)
+            comb = dict(before=before - ref_c, after=self.sm(self._achieved(c["pos"], Ft, Fx)["LR"]) - ref_c)
             comb["after"] = comb["after"] - (comb["after"][sel].mean())      # show relative to its own mid-band level
             if "HB" in c:
                 comb["measured"] = self.sm(c["HB"]) - float(self.sm(c["HB"])[sel].mean())
-        return SimpleNamespace(h={c: hs[c] * scale for c in "LR"}, scale=scale, shift=shift, per=per, comb=comb,
-                               tgt_rel=tgt_rel, params=p, Ft=Ft, mimo_used=mimo_used, info=info)
+        mimo_stats = self._mimo_stats(p, Ft, Fx) if mimo_used else None
+        return SimpleNamespace(h={c: hs[c] * scale for c in "LR"}, hx={k: v * scale for k, v in hx.items()},
+                               scale=scale, shift=shift, per=per, comb=comb, tgt_rel=tgt_rel, params=p, Ft=Ft, Fx=Fx,
+                               mimo_used=mimo_used, mimo_stats=mimo_stats, info=info, modal_used=modal_used,
+                               decay=self._decay_stats(hs, hx) if modal_used else None, risk=risk)
+
+    def _decay_stats(self, hs, hx):
+        """Predicted low-frequency ringing at the centre position, before and after the filters:
+        {ch: (median_ms_before, median_ms_after, worst_before, worst_after)}."""
+        from scipy.signal import fftconvolve
+        import roomcorr_tf as T
+        c = self.center
+        if not c:
+            return None
+        out = {}
+        for ch in "LR":
+            oth = "R" if ch == "L" else "L"
+            ir = np.asarray(self.meas[ch][c["pos"]], float)
+            y = fftconvolve(ir, hs[ch])
+            if (ch + oth) in hx and c["pos"] in self.meas[oth]:
+                x = fftconvolve(np.asarray(self.meas[oth][c["pos"]], float), hx[ch + oth])
+                n = max(len(y), len(x))
+                y = np.pad(y, (0, n - len(y))) + np.pad(x, (0, n - len(x)))
+            b, bw = T.modal_decay(ir, self.fs)
+            a, aw = T.modal_decay(y, self.fs)
+            out[ch] = (b, a, bw, aw)
+        return out
+
+    def _mimo_stats(self, p, Ft, Fx):
+        """Spread across positions (dB) in the MIMO band and predicted modal decay at the centre: SISO-only part vs
+        with support paths.  Used for the design report."""
+        f = self.f
+        lo, hi = getattr(self, "mimo_band", (p.fmin, 150.0))
+        sel = (f >= lo) & (f <= hi)
+        prs = sorted(self.pairs)
+        if len(prs) < 2:
+            return None
+        out = {}
+        for src in "LR":
+            own = np.stack([self.pairs[q]["H" + src] * Ft[src] for q in prs])
+            full = np.stack([self._achieved(q, Ft, Fx)[src] for q in prs])
+
+            def spread(Hs):
+                db = np.array([10 * np.log10(R.oct_smooth(np.abs(H) ** 2, 1 / 6) + TINY) for H in Hs])
+                return float(db[:, sel].std(axis=0).mean())
+            out["spread_" + src] = (spread(own), spread(full))
+        sup = {k: 20 * np.log10(np.abs(v[sel]).max() / (np.abs(Ft[k[0]][sel]).max() + TINY) + TINY) for k, v in Fx.items()}
+        out["support_db"] = sup
+        return out
 
     def design_text(self, ds):
         p = ds.params
@@ -300,10 +612,92 @@ class Analysis:
         if getattr(p, "keep_bass", False):
             out.append(f"低頻音量基準：保留原本低頻能量（目標在 300 Hz 以下平移 左 {bo[0]:+.1f}、右 {bo[1]:+.1f} dB，"
                        "削峰與補谷在低頻互相抵銷，整體低音量不變）")
+        if getattr(ds, "mimo_used", False):
+            lo, hi = getattr(self, "mimo_band", (p.fmin, 150.0))
+            ms = getattr(ds, "mimo_stats", None) or {}
+            sp = [ms.get("spread_" + c) for c in "LR"]
+            sup = ms.get("support_db", {})
+            mode = "餘音控制" if getattr(p, "mimo_phase", 0.0) >= 0.5 else "空間一致"
+            txt = (f"MIMO 支援喇叭（{lo:.0f}–{hi:.0f} Hz，{mode}）：左聲道由右喇叭支援（最大 {sup.get('LR', 0):+.0f} dB）、"
+                   f"右聲道由左喇叭支援（最大 {sup.get('RL', 0):+.0f} dB）")
+            if all(sp):
+                txt += f"；位置間差異 左 {sp[0][0]:.1f} → {sp[0][1]:.1f} dB、右 {sp[1][0]:.1f} → {sp[1][1]:.1f} dB（只用自己的濾波器 → 加上支援）"
+            out.append(txt)
+        gtxt = []
+        for ch, nm in (("L", "左"), ("R", "右")):
+            gd = (ds.info.get(ch) or {}).get("guard") or {}
+            if not gd:
+                continue
+            parts = []
+            if "pre_scale" in gd:
+                wb = gd.get("pre_band")
+                band = f"，最嚴重在 {wb:g} Hz 頻段" if wb else ""
+                if gd["pre_scale"] < 1.0:
+                    parts.append(f"可聽預振鈴 {gd['pre_before']:.0f}→{gd['pre_after']:.0f} dB（相位修正縮小到 {gd['pre_scale'] * 100:.0f}%{band}）")
+                else:
+                    parts.append(f"可聽預振鈴 {gd['pre_before']:.0f} dB（在上限內{band}）")
+            if gd.get("bass_hz", 0) > 0:
+                parts.append(f"{gd['bass_hz']:.0f} Hz 以下只削不補")
+            if gd.get("boost_before", 0) - gd.get("boost_after", 0) > 0.3:
+                parts.append(f"最大提升 {gd['boost_before']:.1f}→{gd['boost_after']:.1f} dB")
+            if gd.get("conf_used") and gd.get("conf_low", 0) > 0.01:
+                parts.append(f"{gd['conf_low'] * 100:.0f}% 的頻段因各位置不一致而減少修正")
+            if parts:
+                gtxt.append(f"{nm}：" + "、".join(parts))
+        if gtxt:
+            out.append("保護機制：" + "；".join(gtxt))
+        mu = getattr(ds, "modal_used", None) or {}
+        if mu:
+            parts = []
+            for ch, nm in (("L", "左"), ("R", "右")):
+                if ch in mu:
+                    parts.append(f"{nm}：" + "、".join(f"{f0:.1f} Hz {t0:.2f}→{t1:.2f} s" for f0, t0, t1 in mu[ch]["modes"]))
+            txt = "模態等化（目標餘音 " + f"{list(mu.values())[0]['target']:.2f} s）：" + "；".join(parts)
+            dc = getattr(ds, "decay", None)
+            if dc:
+                txt += "；預測中央位置 30–250 Hz 餘音（降 20 dB）" + "、".join(
+                    f"{nm} {dc[ch][0]:.0f}→{dc[ch][1]:.0f} ms（最長 {dc[ch][2]:.0f}→{dc[ch][3]:.0f}）"
+                    for ch, nm in (("L", "左"), ("R", "右")) if ch in dc)
+            out.append(txt)
+            if getattr(ds, "mimo_used", False) and getattr(p, "mimo_phase", 0.0) < 0.5:
+                out.append("提示：MIMO「空間一致」會為了讓各位置音量一致而讓支援喇叭也激發模態，抵銷部分模態等化的餘音改善；"
+                           "若以縮短餘音為主，可只開模態等化，或把 MIMO 改成「餘音控制」。")
+        elif getattr(p, "modal", False):
+            out.append("模態等化：沒有找到明顯比正常餘音長的房間模態，未加入。")
         out.append(f"濾波器整體增益 {20 * np.log10(ds.scale):.1f} dB；延遲約 {lat:.0f} ms"
-                   + ("；已啟用 MIMO 聯合校正（300 Hz 以下）" if getattr(ds, "mimo_used", False) else "")
+                   + ("；已啟用 MIMO 聯合校正" if getattr(ds, "mimo_used", False) else "")
                    + (f"；時間對齊：延遲{'左' if ds.shift['L'] else '右'}聲道 "
                       f"{max(ds.shift.values()) / self.fs * 1000:.2f} ms" if any(ds.shift.values()) else ""))
+        out += self._extra_text(ds)
+        return out
+
+    def _extra_text(self, ds):
+        p, out = ds.params, []
+        rk = getattr(ds, "risk", None)
+        if rk:
+            l1 = max(rk["l1_db"].values())
+            out.append(f"削波風險（ERB 平滑後的濾波器增益）：需要預先衰減 {rk['unscaled_required']:.1f} dB、建議 "
+                       f"{rk['unscaled_recommended']:.1f} dB（原始峰值 {rk['raw_peak_db']:+.1f} dB）；套用後最高 "
+                       f"{max(rk['curve'][c][(self.f >= 20) & (self.f <= 20000)].max() for c in 'LR'):+.1f} dB，"
+                       f"任意訊號最壞情況 {l1:+.1f} dB"
+                       + ("；餘量模式：建議值" if getattr(p, "headroom_mode", "原本") == "建議" else ""))
+        extra = []
+        st = None
+        for k, v in STRENGTHS.items():
+            if getattr(p, "mag_window", None) == v["mag"]:
+                st = k
+        if st:
+            extra.append(f"校正強度「{st}」")
+        ew = getattr(p, "ep_window", None)
+        if ew:
+            extra.append(f"相位視窗 {ew[0]:g} 週期／最長 {ew[1] * 1000:.0f} ms")
+        pre, post = getattr(p, "fd_pre_cycles", None), getattr(p, "fd_post_cycles", None)
+        if pre is not None:
+            extra.append(f"頻率相依預振鈴截斷 {pre:g} 週期")
+        if post is not None:
+            extra.append(f"頻率相依後振鈴截斷 {post:g} 週期")
+        if extra:
+            out.append("新增功能：" + "、".join(extra))
         return out
 
 
@@ -357,7 +751,9 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     align = bool(an.center and abs(an.center["dT"]) / an.fs * 1000 > 0.15)
     boost = float(np.interp(conservative, [0, 1], [8, 4]))
     s.update(fmin=fmin, fmax=fmax, max_boost=round(boost, 1), limit_boost=True, dip=10.0, phase="mixed",
-             phase_fmax=400.0, decay=True, mimo=False, align=align, bass=0.0, tilt=0.0, knee=100.0)
+             phase_fmax=400.0, decay=True, mimo=bool(settings.get("mimo", False)), modal=bool(settings.get("modal", False)),
+             align=align, bass=0.0, tilt=0.0,
+             knee=100.0)
     if s.get("preset") in ("平坦", "自訂") and not s.get("points"):
         s["preset"], s["points"] = "自訂", [list(p) for p in AUTO_TARGET]
     # --- candidate search: how much to cut, how fine to follow the curve

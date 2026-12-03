@@ -1,5 +1,7 @@
 """roomcorr_pages.py - the six pages (量測 / 分析 / 目標曲線 / 濾波器 / 低頻控制 / 匯出) following the design deck."""
+import json
 import os
+import time
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
@@ -11,7 +13,8 @@ from scipy.fft import rfftfreq
 import roomcorr as R
 import roomcorr_analysis as A
 import roomcorr_dsp as D
-from roomcorr_measure import KINDS, kinds_for, positions_for, tasks_for
+from roomcorr_measure import KINDS, kinds_for, list_sessions, positions_for, tasks_for
+from roomcorr_paths import SESS_DIR
 from roomcorr_tabs import FAMILIES, Worker
 from roomcorr_theme import (BRIGHT, COBALT, MUTED, ORANGE, TEXT, Card, DashedMeter, GradientButton, LegendChip,
                             MatrixView, MicView, RadioCard, Segmented, Toggle, ToggleBanner, h_title)
@@ -27,7 +30,7 @@ def kind_name(k):
 
 
 def pos_name(p):
-    return {1: "中央", 2: "左 30 cm", 3: "右 30 cm"}.get(p, f"低音位置 {p}")
+    return {1: "中央", 2: "左 30 cm", 3: "右 30 cm"}.get(p, f"位置 {p}")
 
 
 class LabeledSlider(QWidget):
@@ -105,6 +108,22 @@ class MeasurePage(QWidget):
         b.clicked.connect(win.open_measure_settings)
         top.addWidget(b)
         root.addLayout(top)
+        srow = QHBoxLayout()
+        t = QLabel("量測資料")
+        t.setStyleSheet("font-weight:700;")
+        srow.addWidget(t)
+        self.cb_sess = QComboBox()
+        self.cb_sess.setMinimumWidth(260)
+        self.cb_sess.activated.connect(lambda i: win.open_session(self.cb_sess.itemText(i)))
+        srow.addWidget(self.cb_sess, 1)
+        self.b_sess = []
+        for label, fn in (("新量測…", win.prompt_new_session), ("重新命名…", win.rename_session),
+                          ("另存新檔…", win.save_session_as)):
+            bb = GradientButton(label, "outline")
+            bb.clicked.connect(fn)
+            srow.addWidget(bb)
+            self.b_sess.append(bb)
+        root.addLayout(srow)
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -184,16 +203,16 @@ class MeasurePage(QWidget):
         return kinds_for(self.win.mcfg["nsub"])
 
     def positions(self):
-        n = self.win.mcfg["npos"] if self.win.mcfg["nsub"] else 3
-        return positions_for(max(3, n))
+        m = self.win.mcfg
+        return positions_for(max(3, int(m.get("npos_main", 3)), m["npos"] if m["nsub"] else 0))
 
     def on_cell(self, kind, pos):
-        if (kind, pos) in set(tasks_for(self.win.mcfg["nsub"], self.win.mcfg["npos"])):
+        if (kind, pos) in set(self.win.tasks()):
             self.sel = (kind, pos)
             self.refresh()
 
     def on_mic(self, pos):
-        if (self.sel[0], pos) in set(tasks_for(self.win.mcfg["nsub"], self.win.mcfg["npos"])):
+        if (self.sel[0], pos) in set(self.win.tasks()):
             self.sel = (self.sel[0], pos)
             self.refresh()
 
@@ -206,7 +225,7 @@ class MeasurePage(QWidget):
     def refresh(self):
         w = self.win
         kinds, poss = self.kinds(), self.positions()
-        valid = set(tasks_for(w.mcfg["nsub"], w.mcfg["npos"]))
+        valid = set(w.tasks())
         self.matrix.rebuild([(k, n) for k, n in kinds], [(p, pos_name(p)) for p, _ in poss])
         done = 0
         for (k, p), cell in self.matrix.cells.items():
@@ -234,6 +253,19 @@ class MeasurePage(QWidget):
             self.cb_in.setCurrentIndex(i)
         self.cb_in.blockSignals(False)
         self.cal.setText(os.path.basename(w.mic_cal) if w.mic_cal else "（未使用）— 點此選擇")
+        self.cb_sess.blockSignals(True)
+        self.cb_sess.clear()
+        names = list_sessions(SESS_DIR)
+        cur = w.session.name if w.session else ""
+        if cur and cur not in names:
+            names.insert(0, cur)
+        self.cb_sess.addItems(names or ["（尚未量測，按「新量測…」或直接開始量測）"])
+        if cur:
+            self.cb_sess.setCurrentText(cur)
+        self.cb_sess.setEnabled(bool(names) and not w.measuring)
+        self.cb_sess.blockSignals(False)
+        for i, bb in enumerate(self.b_sess):
+            bb.setEnabled(not w.measuring and (i == 0 or w.session is not None))
 
     def set_progress(self, frac, text):
         self.bar.setValue(int(frac * 100))
@@ -335,7 +367,7 @@ class AnalysisPage(QWidget):
     def refresh_matrix(self):
         w = self.win
         kinds = [k for k in kinds_for(w.mcfg["nsub"]) if not k[0].startswith("S")]
-        poss = positions_for(3)
+        poss = positions_for(max(3, int(w.mcfg.get("npos_main", 3))))
         self.matrix.rebuild(kinds, [(p, pos_name(p)) for p, _ in poss])
         for (k, p), cell in self.matrix.cells.items():
             has = bool(w.session and w.session.has(k, p))
@@ -437,26 +469,41 @@ class AnalysisPage(QWidget):
             self.wf.set_data(t, f, Z, -40 if key[3] == "bass" else -35)
 
     def ir_for(self, sel, after):
-        """Impulse response of one matrix cell, optionally convolved with the designed filters."""
+        """Impulse response of one matrix cell, optionally convolved with the designed filters (all paths, so a
+        MIMO design shows the support speaker's contribution too)."""
         from scipy.signal import fftconvolve
         an, ds = self.win.analysis, self.win.design_result
         kind, pos = sel
         m = an.meas
+        l, r = m.get("L", {}).get(pos), m.get("R", {}).get(pos)
+
+        def add(*xs):
+            xs = [x for x in xs if x is not None]
+            n = max(len(x) for x in xs)
+            return sum(np.pad(x, (0, n - len(x))) for x in xs)
+        hx = getattr(ds, "hx", None) or {}
         if kind in ("L", "R"):
-            ir = m.get(kind, {}).get(pos)
+            ir = l if kind == "L" else r
             if ir is None:
                 return None
-            return fftconvolve(ir, ds.h[kind]) if after else np.asarray(ir, float)
-        l, r = m.get("L", {}).get(pos), m.get("R", {}).get(pos)
+            if not after:
+                return np.asarray(ir, float)
+            own = fftconvolve(ir, ds.h[kind])
+            oth = r if kind == "L" else l
+            x = hx.get(kind + ("R" if kind == "L" else "L"))
+            return add(own, fftconvolve(oth, x)) if (x is not None and oth is not None) else own
         if after and l is not None and r is not None:
             a, b = fftconvolve(l, ds.h["L"]), fftconvolve(r, ds.h["R"])
-            n = max(len(a), len(b))
-            return np.pad(a, (0, n - len(a))) + np.pad(b, (0, n - len(b)))
+            parts = [a, b]
+            if "RL" in hx:
+                parts.append(fftconvolve(l, hx["RL"]))
+            if "LR" in hx:
+                parts.append(fftconvolve(r, hx["LR"]))
+            return add(*parts)
         if pos in an.both:
             return np.asarray(an.both[pos], float)
         if l is not None and r is not None:
-            n = max(len(l), len(r))
-            return np.pad(l, (0, n - len(l))) + np.pad(r, (0, n - len(r)))
+            return add(l, r)
         return None
 
 
@@ -581,9 +628,12 @@ class FilterPage(QWidget):
         g.addWidget(self.boost, 4, 0)
         g.addWidget(self.cut, 4, 1)
         c.v.addLayout(g)
-        self.mimo = ToggleBanner("MIMO 聯合校正", "左右聲道與多個量測點一起計算")
+        self.mimo = ToggleBanner("MIMO 聯合校正（支援喇叭）", "低頻由另一顆喇叭發出支援訊號，一起把每個量測點修平（Dirac ART 式）；頻率上限與模式在「進階設定」")
         self.mimo.toggled.connect(lambda v: win.update_setting("mimo", v))
         c.v.addWidget(self.mimo)
+        self.modal = ToggleBanner("模態等化（縮短低頻餘音）", "自動找出房間模態，把它們的餘音縮短到接近中頻的正常餘音；目標時間與頻率上限在「進階設定」")
+        self.modal.toggled.connect(lambda v: win.update_setting("modal", v))
+        c.v.addWidget(self.modal)
         self.keep_bass = ToggleBanner("保留低頻能量", "300 Hz 以下削峰與補谷互相抵銷，低音整體音量不變（關閉＝低頻對齊目標曲線）")
         self.keep_bass.toggled.connect(lambda v: win.update_setting("keep_bass", v))
         c.v.addWidget(self.keep_bass)
@@ -607,12 +657,40 @@ class FilterPage(QWidget):
         c.v.addLayout(br)
         root.addWidget(c, 0)
         c = Card("預覽：校正後頻率響應（平均）")
+        self.view = Segmented([("校正後響應", "resp"), ("削波風險（濾波器增益）", "risk")], "resp", small=True)   # added view
+        self.view.changed.connect(lambda v: self.plot())
+        c.v.addWidget(self.view)
         self.curve = CurveWidget()
         self.curve.editable = False
         self.curve.set_range(-20, 15, 5)
         self.curve.setMaximumHeight(420)
+        self.curve.setMinimumHeight(220)
         c.v.addWidget(self.curve, 1)
-        root.addWidget(c, 1)
+        self.risk_info = QLabel("")
+        self.risk_info.setWordWrap(True)
+        self.risk_info.setStyleSheet(f"color:{MUTED};")
+        self.risk_info.hide()
+        c.v.addWidget(self.risk_info)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(16)
+        bottom.addWidget(c, 3)
+        # ---- 目前掛上去的濾波器（目前模式已存檔、引擎載入的那一組）
+        m = Card("目前掛上去的濾波器")
+        self.m_state = QLabel("")
+        self.m_state.setStyleSheet("font-weight:700;")
+        self.m_info = QLabel("")
+        self.m_info.setWordWrap(True)
+        self.m_info.setStyleSheet(f"color:{MUTED};")
+        self.m_curve = CurveWidget()
+        self.m_curve.editable = False
+        self.m_curve.set_range(-20, 10, 5)
+        self.m_curve.setMinimumHeight(140)
+        m.v.addWidget(self.m_state)
+        m.v.addWidget(self.m_info)
+        m.v.addWidget(self.m_curve, 1)
+        bottom.addWidget(m, 2)
+        root.addLayout(bottom, 1)
+        self._m_cache = (None, None)
         win.settingsChanged.connect(self.sync)
         win.stateChanged.connect(self.sync)
         win.designChanged.connect(self.plot)
@@ -630,6 +708,8 @@ class FilterPage(QWidget):
         self.cut.set(s["max_cut"])
         self.mimo.set_on(bool(s["mimo"]))
         self.keep_bass.set_on(bool(s.get("keep_bass", False)))
+        self.modal.set_on(bool(s.get("modal", False)))
+        self.refresh_mounted()
         fs = int(s["out_fs"])
         if s["phase"] == "linear":
             self.info.setText(f"線性相位的延遲 = 長度 ÷ 2 ÷ 取樣率；{int(s['taps'])} taps、{fs / 1000:g} kHz 時約 "
@@ -639,12 +719,85 @@ class FilterPage(QWidget):
         else:
             self.info.setText(f"混合：最小相位的幅度修正，加上 {s['phase_fmax']:.0f} Hz 以下的相位修正，延遲約 {s['delay_ms']:.0f} ms。")
 
+    def refresh_mounted(self):
+        """Show the filter that is mounted for the current mode (the saved profile the engine plays)."""
+        w = self.win
+        prof = getattr(w, "profiles", {}).get(w.slot)
+        name = w.slot_name()
+        if prof is None:
+            self.m_state.setText(f"「{name}」還沒有掛上濾波器")
+            self.m_info.setText("按「⚡ 自動最佳化並套用」或到「匯出」存檔後，就會掛在這個模式上。")
+            self.m_curve.set_series([])
+            self._m_cache = (None, None)
+            return
+        if getattr(w, "global_bypass", False):
+            st = "Bypass 中（聲音沒有經過濾波器）"
+        elif getattr(w, "preview_prof", None) is not None:
+            st = "正在試聽未存檔的濾波器（不是這一組）"
+        elif getattr(w, "audition_h", None) is not None:
+            st = "FIR 工具試聽中（這一組＋試聽鏈）"
+        elif not w.enabled:
+            st = "已掛上，校正關閉中"
+        elif not w.engine.running:
+            st = "已掛上，校正開啟（音訊尚未啟動）"
+        else:
+            st = "播放中"
+        self.m_state.setText(f"「{name}」：{st}")
+        folder = w.slot_folder()
+        meta, sset = {}, {}
+        try:
+            meta = json.load(open(os.path.join(folder, "mounted.json")))
+        except Exception:  # noqa: BLE001
+            files = [os.path.join(folder, x) for x in os.listdir(folder) if x.endswith(".wav")] if os.path.isdir(folder) else []
+            if files:
+                meta = dict(source="未知", time=time.strftime("%Y-%m-%d %H:%M:%S",
+                                                              time.localtime(max(os.path.getmtime(x) for x in files))))
+        try:
+            sset = json.load(open(os.path.join(folder, "settings.json")))
+        except Exception:  # noqa: BLE001
+            pass
+        mains = [o for o in prof.outputs if o["channel"] <= 1]
+        taps = max((len(h) for o in prof.outputs for _, h, _ in o["paths"]), default=0)
+        lines = [f"來源：{meta.get('source', '未知')}　存檔時間：{meta.get('time', '—')}",
+                 f"輸出：{'、'.join(o['name'] for o in prof.outputs)}；長度 {taps} 點、{prof.fs / 1000:g} kHz",
+                 f"中頻增益 {20 * np.log10(max(prof.mid_gain, 1e-6)):+.1f} dB；最高增益 "
+                 f"{20 * np.log10(max(prof.peak_gain, 1e-6)):+.1f} dB"]
+        if sset:
+            ph = {"min": "最小相位", "linear": "線性相位", "mixed": "混合"}.get(sset.get("phase"), sset.get("phase", "—"))
+            lines.append(f"相位 {ph}、目標「{sset.get('preset', '—')}」、最大提升 {float(sset.get('max_boost', 0)):.1f} dB、"
+                         f"最大衰減 {float(sset.get('max_cut', 0)):.1f} dB")
+        self.m_info.setText("\n".join(lines))
+        if self._m_cache[0] is not prof:
+            n = 1 << 15
+            f = rfftfreq(n, 1 / prof.fs)
+            ix = np.unique(np.geomspace(2, len(f) - 1, 500).astype(int))
+            series = []
+            for o, col in zip(mains, (BRIGHT, COBALT)):
+                F = np.abs(sum(np.fft.rfft(np.asarray(h, float) * g, n) for _, h, g in o["paths"]))
+                db = 10 * np.log10(R.oct_smooth(F ** 2, 1 / 12) + 1e-20)
+                series.append((f"{o['name']} 濾波器", col, f[ix], db[ix], 2.0, False))
+            self._m_cache = (prof, series)
+        self.m_curve.set_series(self._m_cache[1])
+
     def plot(self):
         an, ds = self.win.analysis, self.win.design_result
         if an is None or ds is None:
             self.curve.set_series([])
             return
         ix, fx = an.ix, an.f[an.ix]
+        rk = getattr(ds, "risk", None)
+        if self.view.value() == "risk" and rk:
+            self.curve.set_range(-30, 15, 5)
+            self.curve.set_series([("L 濾波器增益（ERB）", BRIGHT, fx, rk["curve"]["L"][ix], 2.2, False),
+                                   ("R 濾波器增益（ERB）", COBALT, fx, rk["curve"]["R"][ix], 2.2, False),
+                                   ("0 dBFS", ORANGE, fx, np.zeros(len(ix)), 1.4, True)])
+            self.risk_info.setText(f"高於 0 dB 的頻段，滿刻度訊號可能削波。未衰減前：需要 {rk['unscaled_required']:.1f} dB、"
+                                   f"建議 {rk['unscaled_recommended']:.1f} dB；任意訊號最壞情況 "
+                                   f"{max(rk['l1_db'].values()):+.1f} dB（目前餘量模式：{ds.params.headroom_mode}）。")
+            self.risk_info.show()
+            return
+        self.risk_info.hide()
+        self.curve.set_range(-20, 15, 5)
         self.curve.set_series([("L 校正後", BRIGHT, fx, ds.per["L"]["after"][ix], 2.2, False),
                                ("R 校正後", COBALT, fx, ds.per["R"]["after"][ix], 2.2, False),
                                ("目標", "#6B778F", fx, ds.tgt_rel[ix], 1.6, True)])
@@ -680,6 +833,10 @@ class ExportPage(QWidget):
         row.addWidget(t)
         row.addStretch(1)
         c.v.addLayout(row)
+        c.v.addWidget(row_label("檔名（每個模式各自記住；儲存時也會再問一次）"))
+        self.prefix = QLineEdit(win.export_prefix())
+        self.prefix.editingFinished.connect(lambda: win.set_export_prefix(self.prefix.text()))
+        c.v.addWidget(self.prefix)
         c.v.addWidget(row_label("將寫出的檔案"))
         self.files = QLabel("")
         self.files.setStyleSheet(f"font-family:Menlo,monospace;font-size:13px;background:#F6F8FC;border-radius:10px;padding:12px;")
@@ -738,6 +895,8 @@ class ExportPage(QWidget):
 
     def sync(self):
         w = self.win
+        if not self.prefix.hasFocus():
+            self.prefix.setText(w.export_prefix())
         names = w.export_file_names()
         folder = self.folder.text()
         lines = []
