@@ -33,7 +33,8 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      mimo=False, decay=False, limit_boost=True, delay_ms=30.0, phase_fmax=400.0, dip=10.0,
                      pre_ms=30.0, align=False, headroom=1.0, keep_bass=False, mimo_fmax=150.0, mimo_support=1.0,
                      mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0,
-                     guard_pre=False, guard_pre_db=-30.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
+                     guard_pre=False, guard_pre_db=-30.0, guard_pre_bands=False, guard_pre_self=False,
+                     guard_pre_self_db=-20.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
                      guard_slope=24.0, guard_soft=False, guard_confidence=False,
                      # ---- DRC-inspired features (all default to "off" = original behaviour)
                      strength="原本", ep_window=False, ep_cycles=4.0, ep_tmax_ms=30.0,
@@ -86,6 +87,9 @@ def params_from_settings(s):
                        modal=bool(s.get("modal", False)), modal_t60=float(s.get("modal_t60", 0.0)),
                        modal_fmax=float(s.get("modal_fmax", 200.0)),
                        guard_pre=bool(s.get("guard_pre", False)), guard_pre_db=float(s.get("guard_pre_db", -30.0)),
+                       guard_pre_bands=bool(s.get("guard_pre_bands", False)),
+                       guard_pre_self=bool(s.get("guard_pre_self", False)),
+                       guard_pre_self_db=float(s.get("guard_pre_self_db", -20.0)),
                        guard_bass=bool(s.get("guard_bass", False)), guard_bass_hz=float(s.get("guard_bass_hz", 0.0)),
                        guard_slope_on=bool(s.get("guard_slope_on", False)), guard_slope=float(s.get("guard_slope", 24.0)),
                        guard_soft=bool(s.get("guard_soft", False)),
@@ -632,10 +636,17 @@ class Analysis:
             if "pre_scale" in gd:
                 wb = gd.get("pre_band")
                 band = f"，最嚴重在 {wb:g} Hz 頻段" if wb else ""
-                if gd["pre_scale"] < 1.0:
-                    parts.append(f"可聽預振鈴 {gd['pre_before']:.0f}→{gd['pre_after']:.0f} dB（相位修正縮小到 {gd['pre_scale'] * 100:.0f}%{band}）")
+                kind = "可聽預振鈴" if gd.get("pre_kind", "acoustic") == "acoustic" else "濾波器本身的預振鈴"
+                sc = gd.get("pre_scales")
+                if sc and any(v < 1.0 for v in sc.values()):
+                    keep = "、".join(f"{fc:g} Hz {v * 100:.0f}%" for fc, v in sorted(sc.items()))
+                    parts.append(f"{kind} {gd['pre_before']:.0f}→{gd['pre_after']:.0f} dB（分頻段保留相位修正：{keep}）")
+                elif gd["pre_scale"] < 1.0:
+                    parts.append(f"{kind} {gd['pre_before']:.0f}→{gd['pre_after']:.0f} dB（相位修正縮小到 {gd['pre_scale'] * 100:.0f}%{band}）")
                 else:
-                    parts.append(f"可聽預振鈴 {gd['pre_before']:.0f} dB（在上限內{band}）")
+                    parts.append(f"{kind} {gd['pre_before']:.0f} dB（在上限內{band}）")
+                if "pre_self_before" in gd:
+                    parts.append(f"濾波器本身的預振鈴 {gd['pre_self_before']:.0f}→{gd['pre_self_after']:.0f} dB")
             if gd.get("bass_hz", 0) > 0:
                 parts.append(f"{gd['bass_hz']:.0f} Hz 以下只削不補")
             if gd.get("boost_before", 0) - gd.get("boost_after", 0) > 0.3:
