@@ -12,7 +12,7 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
-                               QProgressBar,
+                               QProgressBar, QScrollArea, QFrame,
                                QPushButton, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 from scipy import signal
@@ -271,7 +271,14 @@ class AdvancedDialog(QDialog):
         self.setWindowTitle("進階設定")
         self.win = win
         s = win.cur
-        f = QFormLayout(self)
+        outer = QVBoxLayout(self)                 # scrollable: the list of options no longer fits small screens
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        f = QFormLayout(body)
+        sc.setWidget(body)
+        outer.addWidget(sc, 1)
 
         def dsp(lo, hi, v, suf="", step=1.0):
             d = QDoubleSpinBox()
@@ -370,9 +377,57 @@ class AdvancedDialog(QDialog):
         self.fixrs = QCheckBox("重採樣保持濾波器增益（修正升頻 +6 dB 並保留舊 Nyquist 以上頻段）")
         self.fixrs.setChecked(bool(s.get("fix_resample", False)))
         f.addRow("", self.fixrs)
+        # ---- all-pass phase notes (defaults keep the original behaviour)
+        sep = QLabel("── 相位工具（全通配對、分頻相位、VBA；預設關閉）──")
+        sep.setStyleSheet(f"color:{MUTED};")
+        f.addRow(sep)
+        self.apm = QCheckBox("左右全通配對（讓左右 excess phase 一致）")
+        self.apm.setChecked(bool(s.get("ap_match", False)))
+        self.apm.setToolTip("自動找全通濾波器（頻率、Q、一般或時間反轉、必要時成對相反方向），\n讓左右喇叭的 excess phase 一致；每一段都檢查可聽的前回音。")
+        self.apq = dsp(1, 30, s.get("ap_q", 10.0), "", 0.5)
+        self.apf = dsp(200, 5000, s.get("ap_fmax", 2000.0), " Hz", 100)
+        self.aprev = QCheckBox("　允許時間反轉全通")
+        self.aprev.setChecked(bool(s.get("ap_rev", True)))
+        self.aprev.setToolTip("時間反轉全通會產生前回音，每一段都會檢查可聽度；超過上限就降低 Q 或放棄。")
+        self.appre = dsp(-60, -10, s.get("ap_pre_db", -30.0), " dB", 1)
+        f.addRow("", self.apm)
+        f.addRow("　全通 Q 上限", self.apq)
+        f.addRow("　配對頻率上限", self.apf)
+        f.addRow("", self.aprev)
+        f.addRow("　前回音上限（建議 −30）", self.appre)
+        self.xo = QCheckBox("分頻相位線性化")
+        self.xo.setChecked(bool(s.get("xo_phase", False)))
+        self.xo.setToolTip("自動找出喇叭分頻器造成的相位轉動（1 或 2 階全通模型），用時間反轉全通抵消。")
+        self.xohz = dsp(0, 5000, s.get("xo_hz", 0.0), " Hz", 50)
+        f.addRow("", self.xo)
+        f.addRow("　分頻點（0＝自動搜尋；Tannoy Arden 約 1100）", self.xohz)
+        self.vba = QCheckBox("VBA 低頻模組")
+        self.vba.setChecked(bool(s.get("vba", False)))
+        self.vba.setToolTip("加一個延遲、反相、低通的副本，抵消後牆等強烈的低頻反射；\n延遲與強度依量測自動搜尋，沒有改善就不使用。")
+        self.vbafc = dsp(40, 300, s.get("vba_fc", 120.0), " Hz", 10)
+        f.addRow("", self.vba)
+        f.addRow("　VBA 低通頻率", self.vbafc)
+        m = win.mcfg
+        sep = QLabel("── 量測與分析（全部模式共用；預設關閉）──")
+        sep.setStyleSheet(f"color:{MUTED};")
+        f.addRow(sep)
+        self.micmp = QCheckBox("麥克風校正檔用最小相位版本")
+        self.micmp.setChecked(bool(m.get("mic_minphase", False)))
+        self.micmp.setToolTip("原本只修正麥克風的幅度；打開後也修正它的相位（由幅度推算最小相位）。改變後會重新分析。")
+        self.robust = QCheckBox("重複掃頻：次取樣對齊＋剔除異常")
+        self.robust.setChecked(bool(m.get("sweep_robust", False)))
+        self.robust.setToolTip("重複次數 2 以上才有作用：每次掃頻以次取樣精度對齊，\n和其他次差異太大（噪音、有人走動）的一次不列入平均。")
+        f.addRow("", self.micmp)
+        f.addRow("", self.robust)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
-        f.addRow(ok)
+        outer.addWidget(ok)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scr = self.screen().availableGeometry() if self.screen() else None
+        wmax = int(scr.width() * 0.9) if scr else 1200
+        hmax = int(scr.height() * 0.85) if scr else 820
+        self.resize(min(body.sizeHint().width() + sc.verticalScrollBar().sizeHint().width() + 40, wmax),
+                    min(body.sizeHint().height() + 90, hmax))
 
     def accept(self):
         self.win.update_many(dict(delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
@@ -390,7 +445,17 @@ class AdvancedDialog(QDialog):
                                   ep_cycles=self.epc.value(), ep_tmax_ms=self.ept.value(), fd_trunc=self.fdt.isChecked(),
                                   fd_pre_cycles=self.fdpre.value(), fd_post_cycles=self.fdpost.value(),
                                   headroom_mode=self.hmode.currentData(),
-                                  fix_resample=self.fixrs.isChecked()))
+                                  fix_resample=self.fixrs.isChecked(),
+                                  ap_match=self.apm.isChecked(), ap_q=self.apq.value(), ap_fmax=self.apf.value(),
+                                  ap_rev=self.aprev.isChecked(), ap_pre_db=self.appre.value(),
+                                  xo_phase=self.xo.isChecked(), xo_hz=self.xohz.value(),
+                                  vba=self.vba.isChecked(), vba_fc=self.vbafc.value()))
+        m = self.win.mcfg
+        re_an = bool(m.get("mic_minphase", False)) != self.micmp.isChecked()
+        m["mic_minphase"], m["sweep_robust"] = self.micmp.isChecked(), self.robust.isChecked()
+        self.win.save_cfg()
+        if re_an and self.win.session is not None:
+            self.win.run_analysis()
         super().accept()
 
 
@@ -1133,7 +1198,7 @@ class MainWindow(QMainWindow):
                         f"[{self.m_done + 1}/{self.m_total}] {desc} · {kind_name(kind)}　掃頻中（約 {(dur + 2) * rep:.0f} 秒）…")
         self.measureChanged.emit()
         self.mworker = Worker(lambda prog: run_sweep(a["fs"], a["mic_dev"], a["mic_ch"], a["out_dev"], a["out_chs"],
-                                                     dur, lvl, rep))
+                                                     dur, lvl, rep, robust=bool(m.get("sweep_robust", False))))
         self.mworker.done.connect(self._task_done)
         self.mworker.failed.connect(self._task_failed)
         self.mworker.start()
@@ -1152,6 +1217,11 @@ class MainWindow(QMainWindow):
         self.session.save(kind, pos, full, int(self.mcfg["rate"]), snr)
         self.m_done += 1
         self.pages["measure"].set_progress(self.m_done / self.m_total, f"完成 {pos_name(pos)} · {kind_name(kind)}")
+        import roomcorr_measure as RM
+        if self.mcfg.get("sweep_robust") and RM.LAST_SWEEP.get("rejected"):
+            self.pages["measure"].status.setText(f"{pos_name(pos)} · {kind_name(kind)}：第 {RM.LAST_SWEEP['rejected']} 次掃頻"
+                                                 f"和其他次差異太大，已剔除（採用 {RM.LAST_SWEEP['used']}/{RM.LAST_SWEEP['n']} 次）。")
+            RM.LAST_SWEEP.clear()
         if isinstance(snr, (int, float)) and snr == snr and snr < 30:
             self.pages["measure"].status.setText(f"⚠ {pos_name(pos)} · {kind_name(kind)} 的 SNR 只有 {snr:.0f} dB，建議提高音量或減少噪音後重測。")
         self.measureChanged.emit()
@@ -1205,7 +1275,8 @@ class MainWindow(QMainWindow):
             return
         self.status("分析中…")
         cal = self.mic_cal
-        self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog))
+        cmp = bool(self.mcfg.get("mic_minphase", False))
+        self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog, cal_minphase=cmp))
         self.aworker.progress.connect(self.status)
         self.aworker.done.connect(self._analysis_done)
         self.aworker.failed.connect(self._analysis_failed)

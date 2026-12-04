@@ -124,9 +124,14 @@ class CurveWidget(QWidget):
         p.setClipRect(rc)
         for label, color, fx, y, w, dashed in self.series:
             path = QPainterPath()
-            for i, (a, b) in enumerate(zip(fx, y)):
+            gap = True
+            for a, b in zip(fx, y):
+                if b != b:                       # NaN: break the line (e.g. phase wrapping at ±180°)
+                    gap = True
+                    continue
                 pt = (self.fx(min(max(a, self.xmin), self.xmax)), self.fy(float(b)))
-                path.moveTo(*pt) if i == 0 else path.lineTo(*pt)
+                path.moveTo(*pt) if gap else path.lineTo(*pt)
+                gap = False
             pen = QPen(QColor(color), w)
             if dashed:
                 pen.setStyle(Qt.DashLine)

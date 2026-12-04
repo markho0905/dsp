@@ -292,7 +292,13 @@ def cmd_measure(a):
             print("  WARNING: microphone input clipped - lower --level or the mic gain")
         ref = deconvolve(rec[:, 1].astype(float), sweep) if a.loop_ch else None
         irs.append(extract_ir(deconvolve(mic, sweep), ref, int(a.ir_len * fs), pre))
-    ir = np.mean(irs, axis=0)
+    if getattr(a, "robust", False) and len(irs) > 1:     # added: sub-sample alignment + outlier rejection
+        from roomcorr_measure import robust_average
+        ir, info = robust_average(irs, fs)
+        print(f"  robust average: used {info['used']}/{info['n']} sweeps"
+              + (f", rejected {info['rejected']}" if info["rejected"] else ""))
+    else:
+        ir = np.mean(irs, axis=0)
     tail = ir[-int(0.2 * len(ir)):]
     print(f"  peak/noise-floor ~ {20 * np.log10(np.abs(ir).max() / (tail.std() + TINY)):.0f} dB")
     save_meas(a.dir, a.channel, a.pos, ir, fs, bool(a.loop_ch))
@@ -765,6 +771,8 @@ def build_parser():
     m.add_argument("--f2", type=float, default=22000)
     m.add_argument("--level", type=float, default=-18, help="dBFS")
     m.add_argument("--repeat", type=int, default=2)
+    m.add_argument("--robust", action="store_true",
+                   help="align repeated sweeps with sub-sample precision and drop outliers before averaging")
     m.add_argument("--ir-len", type=float, default=1.0)
     m.set_defaults(fn=cmd_measure)
 

@@ -120,23 +120,36 @@ def excess_of(f, H, nfft, smooth=1 / 12):
     return np.unwrap(np.angle(E))
 
 
-def excess_phase_curves(an, win_ms=None, cal_minphase=False, nfft=1 << 17):
-    """{ 'f': grid, 'L': deg, 'R': deg, 'avg': deg, 'dev': R - L (deg, wrapped), 'flag': [(f_lo, f_hi, max_dev)] }
-    averaged over every position measured for both speakers (circular mean of the per-position excess phase).
+def channel_excess(irs, fs, win_ms, cal=None, nfft=1 << 17, h=None, consistency=False):
+    """Excess phase (deg on GRID) of one speaker: circular mean over positions of each position's excess phase.
+    h: optional filter convolved with every IR first (the corrected response).  cal(f, nfft) -> complex divisor.
+    consistency=True also returns |mean of unit phasors| (1 = every position agrees, 0 = random)."""
+    from scipy.signal import fftconvolve
+    acc = np.zeros(len(GRID), complex)
+    for ir in irs:
+        x = np.asarray(ir, float)
+        if h is not None:
+            x = fftconvolve(x, np.asarray(h, float))
+        f, H = _long_spectrum(x, fs, nfft, win_ms)
+        if cal is not None:
+            H = H / cal(f, nfft)
+        acc += np.exp(1j * np.interp(GRID, f, excess_of(f, H, nfft)))
+    if consistency:
+        return np.degrees(np.unwrap(np.angle(acc))), np.abs(acc) / max(len(irs), 1)
+    return np.degrees(np.unwrap(np.angle(acc)))
+
+
+def excess_phase_curves(an, hs=None, win_ms=None, thresh=30.0):
+    """{ 'f': grid, 'L': deg, 'R': deg, 'avg': deg, 'dev': R - L (deg, wrapped), 'flag': [(f_lo, f_hi, worst)] }
+    over every position of each speaker (circular mean).  hs = {'L': h, 'R': h} for the corrected response.
     Window: L 500 ms, R 1000 ms by default (the notes' setting); win_ms=(l, r) overrides it."""
-    fs = an.fs
     wl, wr = win_ms or (500.0, 1000.0)
+    cal = (lambda f, n: cal_response(an, f, n, getattr(an, "cal_minphase", False))) if an.cal is not None else None
     out = {"f": GRID}
-    f = None
     for ch, w in (("L", wl), ("R", wr)):
-        acc = np.zeros(len(GRID), complex)
-        for pos in sorted(an.meas[ch]):
-            f, H = _long_spectrum(an.meas[ch][pos], fs, nfft, w)
-            H = H / cal_response(an, f, nfft, cal_minphase)
-            ep = excess_of(f, H, nfft)
-            acc += np.exp(1j * np.interp(GRID, f, ep))
-        out[ch] = np.degrees(np.unwrap(np.angle(acc)))
-    _finish(out)
+        irs = [an.meas[ch][q] for q in sorted(an.meas[ch])]
+        out[ch] = channel_excess(irs, an.fs, w, cal, h=None if hs is None else hs[ch])
+    _finish(out, thresh)
     return out
 
 
@@ -191,6 +204,7 @@ def match_lr(f, epL, epR, fs, f_lo=60.0, f_hi=2000.0, thresh=30.0, max_secs=4, q
     fv = f[sel]
     w = np.ones(len(fv)) if weight is None else np.asarray(weight, float)[sel]
     w = w / (w.sum() + TINY)
+    trust = w >= 0.3 * (w.max() if len(w) else 0.0)     # frequencies where the positions agree on the phase
     L0, R0 = np.asarray(epL, float)[sel], np.asarray(epR, float)[sel]
     secs = {"L": [], "R": []}
     log = []
@@ -203,14 +217,14 @@ def match_lr(f, epL, epR, fs, f_lo=60.0, f_hi=2000.0, thresh=30.0, max_secs=4, q
         return float(np.sqrt(np.sum(w * e ** 2)))
 
     c0 = cost([], [])
-    worst0 = float(np.max(np.abs(resid([], [])))) if len(fv) else 0.0
+    worst0 = float(np.max(np.abs(resid([], [])[trust]))) if len(fv) else 0.0
     cur = c0
     for it in range(max_secs):
         e = resid(secs["L"], secs["R"])
-        if not len(e) or np.max(np.abs(e)) <= thresh:
+        if not len(e) or np.max(np.abs(e[trust])) <= thresh:
             break
-        # centre the search on the worst remaining deviation
-        k = int(np.argmax(np.abs(e) * (w > 0)))
+        # centre the search on the worst remaining (trusted) deviation
+        k = int(np.argmax(np.abs(e) * trust))
         fc = fv[k]
         best = None
         for ch in "LR":
@@ -218,7 +232,7 @@ def match_lr(f, epL, epR, fs, f_lo=60.0, f_hi=2000.0, thresh=30.0, max_secs=4, q
                 for q0 in (0.7, 2.0, 5.0, min(9.0, q_max)):
                     def obj(x, ch=ch, rev=rev):
                         s = dict(f=float(np.exp(x[0])), q=float(np.exp(x[1])), order=2, rev=rev)
-                        if not (f_lo * 0.7 <= s["f"] <= f_hi * 1.3) or not (0.3 <= s["q"] <= q_max):
+                        if not (f_lo * 0.7 <= s["f"] <= f_hi) or not (0.3 <= s["q"] <= q_max):
                             return 1e9
                         if rev and ring_ms(s) > max_ring_ms:
                             return 1e9
@@ -250,39 +264,44 @@ def match_lr(f, epL, epR, fs, f_lo=60.0, f_hi=2000.0, thresh=30.0, max_secs=4, q
         cur = c
         if prog:
             prog(f"全通配對 {it + 1}")
-    worst1 = float(np.max(np.abs(resid(secs["L"], secs["R"])))) if len(fv) else 0.0
+    worst1 = float(np.max(np.abs(resid(secs["L"], secs["R"])[trust]))) if len(fv) else 0.0
     return dict(L=secs["L"], R=secs["R"], before=c0, after=cur, worst_before=worst0, worst_after=worst1, log=log)
 
 
 # ------------------------------------------------------------------ crossover phase
+def _circ_cost(fv, e_deg, w, taus):
+    """Circular spread (deg) of e - (const + 2 pi f tau), best tau of `taus` (s): a residual delay and a constant
+    phase are not part of the crossover.  Robust to 360-degree unwrapping slips."""
+    E = w * np.exp(1j * np.radians(e_deg))
+    Rm = np.abs(np.exp(2j * np.pi * np.outer(taus, fv)) @ E).max() / (w.sum() + TINY)
+    return float(np.degrees(np.sqrt(-2 * np.log(np.clip(Rm, 1e-6, 1.0)))))
+
+
 def crossover_fit(f, ep_deg, fs, f_xo=0.0, weight=None):
     """Fit the speaker's excess phase around its crossover with one all-pass (1st or 2nd order).
-    f_xo = 0 searches 300 Hz - 4 kHz.  Returns (section or None, rms_before, rms_after)."""
+    f_xo = 0 searches 300 Hz - 4 kHz.  Returns (section or None, spread_before_deg, spread_after_deg)."""
     f = np.asarray(f, float)
     lo, hi = (f_xo / 4, f_xo * 4) if f_xo > 0 else (100.0, 8000.0)
     sel = (f >= lo) & (f <= hi)
     fv, ep = f[sel], np.asarray(ep_deg, float)[sel]
     w = np.ones(len(fv)) if weight is None else np.asarray(weight, float)[sel]
-    w = w / (w.sum() + TINY)
+    taus = np.linspace(-1.5e-3, 1.5e-3, 151)
 
     def c_of(s):
-        e = ep - ap_phase_deg([s], fv, fs)
-        e = e - np.sum(w * e)                         # a constant phase offset is not the crossover
-        return float(np.sqrt(np.sum(w * e ** 2)))
-    e0 = ep - np.sum(w * ep)
-    rms0 = float(np.sqrt(np.sum(w * e0 ** 2)))
+        return _circ_cost(fv, ep - ap_phase_deg([s], fv, fs), w, taus)
+    rms0 = _circ_cost(fv, ep, w, taus)
     best = (rms0, None)
-    centres = [f_xo] if f_xo > 0 else list(np.geomspace(300, 4000, 9))
+    centres = [f_xo] if f_xo > 0 else list(np.geomspace(300, 4000, 7))
     for fc in centres:
         for order in (1, 2):
-            for q0 in ((0.5,) if order == 1 else (0.5, 0.7, 1.2)):
+            for q0 in ((0.5,) if order == 1 else (0.5, 0.8)):
                 def obj(x, order=order):
                     s = dict(f=float(np.exp(x[0])), q=float(np.exp(x[1])), order=order)
                     if not (lo <= s["f"] <= hi) or not (0.3 <= s["q"] <= 3.0):
                         return 1e9
                     return c_of(s)
                 r = optimize.minimize(obj, [np.log(fc), np.log(q0)], method="Nelder-Mead",
-                                      options=dict(xatol=1e-3, fatol=1e-3, maxiter=200))
+                                      options=dict(xatol=1e-3, fatol=1e-2, maxiter=120))
                 if r.fun < best[0]:
                     best = (r.fun, dict(f=float(np.exp(r.x[0])), q=float(np.exp(r.x[1])), order=order))
     return best[1], rms0, best[0]
@@ -346,3 +365,96 @@ def vba_fir(v, fs, taps):
     b, a = signal.butter(2, v["fc"], fs=fs)
     LP = signal.freqz(b, a, worN=f, fs=fs)[1]
     return irfft(rfft(x, n) * (1 - v["g"] * LP * np.exp(-2j * np.pi * f * T / fs)), n)[:taps]
+
+
+# ------------------------------------------------------------------ design stage (called from Analysis.design)
+def filter_peak(h, p, fs):
+    """Main-arrival sample of a designed filter: taps/2 (linear), delay_ms (mixed) or its absolute maximum (min)."""
+    mode = getattr(p, "phase_mode", "mixed")
+    if mode == "linear":
+        return p.taps // 2
+    if mode == "mixed" and getattr(p, "phase_fmax", 0) > 0:
+        return int(p.delay_ms * 1e-3 * fs)
+    return int(np.argmax(np.abs(h)))
+
+
+def phase_stage(an, p, hs, hx, nfft):
+    """Optional steps after the magnitude / phase design, in this order:
+       1. crossover phase linearisation  (p.xo_phase; p.xo_hz = 0 -> search)
+       2. VBA low-frequency module        (p.vba; p.vba_fc)
+       3. L/R all-pass matching           (p.ap_match; p.ap_q, p.ap_rev, p.ap_pre_db)
+    Sections act on everything that drives a speaker (its own filter and the MIMO path into it).
+    Returns (hs, hx, info) - info is None when nothing was switched on."""
+    on = [k for k in ("xo_phase", "vba", "ap_match") if getattr(p, k, False)]
+    if not on:
+        return hs, hx, None
+    fs, taps = an.fs, p.taps
+    hs, hx = dict(hs), dict(hx)
+    info = dict(xo={}, vba={}, ap=None, log=[])
+    cal = (lambda f, n: cal_response(an, f, n, getattr(an, "cal_minphase", False))) if an.cal is not None else None
+    pre_db = float(getattr(p, "ap_pre_db", -30.0))
+    peak_ms = {c: filter_peak(hs[c], p, fs) / fs * 1000 for c in "LR"}
+
+    def drive(ch, fn):
+        hs[ch] = fn(hs[ch])
+        for k in list(hx):
+            if k[1] == ch:
+                hx[k] = fn(hx[k])
+
+    def irs(ch):
+        return [an.meas[ch][q] for q in sorted(an.meas[ch])]
+
+    if getattr(p, "xo_phase", False):
+        for ch in "LR":
+            ep, cons = channel_excess(irs(ch), fs, 40.0, cal, h=hs[ch], consistency=True)
+            sec, r0, r1 = crossover_fit(GRID, ep, fs, float(getattr(p, "xo_hz", 0.0)), weight=cons ** 2)
+            if sec is None or r0 < 10.0 or r1 > 0.7 * r0:
+                info["log"].append(f"{'左' if ch == 'L' else '右'}：沒有找到可修正的分頻相位（殘差 {r0:.0f}°）")
+                continue
+            sec = dict(sec, rev=True)
+            if ring_ms(sec) > 0.8 * peak_ms[ch]:
+                info["log"].append(f"{'左' if ch == 'L' else '右'}：分頻相位修正需要較長的濾波器延遲，略過")
+                continue
+            pe = pre_echo_db([sec], fs)
+            if pe > pre_db:
+                info["log"].append(f"{'左' if ch == 'L' else '右'}：分頻相位修正前回音 {pe:.0f} dB 過高，略過")
+                continue
+            drive(ch, lambda h, s=sec: apply_sections(h, [s], fs, nfft, taps))
+            info["xo"][ch] = dict(sec=sec, before=r0, after=r1, pre=pe)
+            info["log"].append(f"{'左' if ch == 'L' else '右'}：分頻相位 {sec['f']:.0f} Hz {sec['order']} 階"
+                               f"{'' if sec['order'] == 1 else ' Q %.2f' % sec['q']}，殘差 {r0:.0f}° → {r1:.0f}°")
+
+    if getattr(p, "vba", False):
+        from scipy.signal import fftconvolve
+        for ch in "LR":
+            corr = [fftconvolve(np.asarray(x, float), hs[ch])[:len(x) + taps] for x in irs(ch)]
+            v = vba_search(corr, fs, fc=float(getattr(p, "vba_fc", 120.0)), fmin=max(15.0, p.fmin * 0.8))
+            if v is None:
+                info["log"].append(f"{'左' if ch == 'L' else '右'}：VBA 沒有改善低頻餘音，未使用")
+                continue
+            g = vba_fir(v, fs, taps)
+            drive(ch, lambda h, g=g: fftconvolve(h, g)[:taps])
+            info["vba"][ch] = v
+            info["log"].append(f"{'左' if ch == 'L' else '右'}：VBA 延遲 {v['T_ms']:.1f} ms、強度 {v['g']:.1f}，"
+                               f"{v['late_before'] - v['late_after']:.1f} dB 低頻餘音減少")
+
+    if getattr(p, "ap_match", False):
+        ep, cons = {}, {}
+        for c in "LR":
+            ep[c], cons[c] = channel_excess(irs(c), fs, 500.0 if c == "L" else 1000.0, cal, h=hs[c], consistency=True)
+        ring = min(25.0, 0.8 * min(peak_ms.values()))
+        allow_rev = bool(getattr(p, "ap_rev", True)) and ring >= 3.0
+        r = match_lr(GRID, ep["L"], ep["R"], fs, f_lo=max(40.0, p.fmin), f_hi=float(getattr(p, "ap_fmax", 2000.0)),
+                     q_max=float(getattr(p, "ap_q", 10.0)), allow_rev=allow_rev, max_ring_ms=ring, pre_db=pre_db,
+                     weight=(cons["L"] * cons["R"]) ** 2)
+        for ch in "LR":
+            if r[ch]:
+                drive(ch, lambda h, s=r[ch]: apply_sections(h, s, fs, nfft, taps))
+        info["ap"] = r
+        if not r["log"]:
+            r["log"] = [f"左右 excess phase 偏差都在 30° 以內（加權 RMS {r['before']:.0f}°），不需要全通配對"
+                        if r["worst_before"] <= 30.0 else
+                        f"左右 excess phase 最大偏差 {r['worst_before']:.0f}°（加權 RMS {r['before']:.0f}°），"
+                        "找不到能明顯改善的全通濾波器"]
+        info["log"] += r["log"]
+    return hs, hx, info

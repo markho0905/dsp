@@ -297,7 +297,7 @@ class AnalysisPage(QWidget):
 
         c = Card()
         hr = QHBoxLayout()
-        self.seg_view = Segmented([("頻率響應", "fr"), ("光譜圖", "spec"), ("瀑布圖", "wf")], "fr")
+        self.seg_view = Segmented([("頻率響應", "fr"), ("光譜圖", "spec"), ("瀑布圖", "wf"), ("相位（excess）", "ep")], "fr")
         self.seg_view.changed.connect(self.on_view)
         self.seg_state = Segmented([("校正前", "before"), ("校正後", "after")], "after", small=True)
         self.seg_state.changed.connect(self.on_state)
@@ -318,7 +318,13 @@ class AnalysisPage(QWidget):
         self.curve.setMinimumHeight(300)
         self.spec = SpectrogramWidget()
         self.wf = WaterfallWidget()
-        for wd in (self.curve, self.spec, self.wf):
+        self.epc = CurveWidget()                     # added: L / R excess phase and their deviation
+        self.epc.editable = False
+        self.epc.show_target = False
+        self.epc.yunit = "°"
+        self.epc.set_range(-180, 180, 45)
+        self.epc.setMinimumHeight(300)
+        for wd in (self.curve, self.spec, self.wf, self.epc):
             self.charts.addWidget(wd)
         c.v.addWidget(self.charts, 1)
         root.addWidget(c, 3)
@@ -348,8 +354,8 @@ class AnalysisPage(QWidget):
     # ---- controls
     def on_view(self, v):
         self.view = v
-        self.charts.setCurrentIndex({"fr": 0, "spec": 1, "wf": 2}[v])
-        self.seg_span.setVisible(v != "fr")
+        self.charts.setCurrentIndex({"fr": 0, "spec": 1, "wf": 2, "ep": 3}[v])
+        self.seg_span.setVisible(v not in ("fr", "ep"))
         self.refresh_chart()
 
     def on_state(self, v):
@@ -384,8 +390,45 @@ class AnalysisPage(QWidget):
             lines += an.design_text(ds)
         self.report.setText("\n".join("• " + ln for ln in lines) if lines else "完成量測與分析後，這裡會列出左右平衡、到達時間差、低頻峰谷、位置間差異與殘響時間。")
         self.seg_view.setVisible(True)
-        self.seg_span.setVisible(self.view != "fr")
+        self.seg_span.setVisible(self.view not in ("fr", "ep"))
         self.refresh_chart()
+
+    # ---- excess phase (L / R, long rectangular window, first peak at t = 0)
+    def show_excess(self, an, ds):
+        import roomcorr_phase as PH
+        key = ("ep", self.state, id(ds) if self.state == "after" else id(an))
+        if key not in self.cache:
+            self.msg.setText("計算 excess phase 中…")
+            self.msg.repaint()
+            try:
+                self.cache[key] = PH.excess_phase_curves(an, hs=dict(ds.h) if self.state == "after" else None)
+            except Exception as e:  # noqa: BLE001
+                self.epc.set_series([])
+                self.msg.setText(f"無法計算 excess phase：{e}")
+                return
+        c = self.cache[key]
+        f = c["f"]
+
+        def wrapped(y):
+            w = (np.asarray(y, float) + 180.0) % 360.0 - 180.0
+            w[1:][np.abs(np.diff(w)) > 180.0] = np.nan          # no vertical lines at the ±180° wrap
+            return w
+        lim = np.full(len(f), 30.0)
+        self.epc.set_xrange(20, 20000)
+        self.epc.set_series([("左", ORANGE, f, wrapped(c["L"]), 1.3, False),
+                             ("右", COBALT, f, wrapped(c["R"]), 1.3, False),
+                             ("左右平均", "#6B778F", f, wrapped(c["avg"]), 1.1, True),
+                             ("偏差（右−左）", "#E8382A", f, c["dev"], 2.8, False),
+                             ("±30°", "#B0B8C8", f, lim, 1.0, True), ("", "#B0B8C8", f, -lim, 1.0, True)])
+        flags = PH.deviation_regions(f, c["dev"], 30.0, fmin=20.0, fmax=2000.0)
+        what = "校正後" if self.state == "after" else "校正前"
+        if flags:
+            txt = "、".join(f"{lo:.0f}–{hi:.0f} Hz（{d:+.0f}°）" if hi > lo * 1.05 else f"{lo:.0f} Hz（{d:+.0f}°）"
+                           for lo, hi, d in flags[:8])
+            self.msg.setText(f"{what}左右 excess phase 偏差超過 30°（20 Hz–2 kHz）：{txt}"
+                             + ("…" if len(flags) > 8 else "") + "。可在「進階設定 → 相位工具」開啟左右全通配對。")
+        else:
+            self.msg.setText(f"{what}左右 excess phase 在 20 Hz–2 kHz 內偏差都在 30° 以內。")
 
     # ---- charts
     def refresh_chart(self):
@@ -414,6 +457,9 @@ class AnalysisPage(QWidget):
                 series.append(("平均校正後", COBALT, fx, ds.per[self.sel[0]]["after"][ix], 2.2, False))
             self.curve.set_xrange(20, 20000)
             self.curve.set_series(series)
+            return
+        if self.view == "ep":
+            self.show_excess(an, ds)
             return
         lo, hi = (15.0, 500.0) if self.span == "bass" else (20.0, 20000.0)
         wd = self.spec if self.view == "spec" else self.wf

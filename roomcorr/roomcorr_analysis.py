@@ -39,7 +39,10 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      # ---- DRC-inspired features (all default to "off" = original behaviour)
                      strength="原本", ep_window=False, ep_cycles=4.0, ep_tmax_ms=30.0,
                      fd_trunc=False, fd_pre_cycles=6.0, fd_post_cycles=15.0,
-                     headroom_mode="原本", fix_resample=False)
+                     headroom_mode="原本", fix_resample=False,
+                     # ---- all-pass phase notes (all default to "off")
+                     xo_phase=False, xo_hz=0.0, vba=False, vba_fc=120.0,
+                     ap_match=False, ap_q=10.0, ap_rev=True, ap_pre_db=-30.0, ap_fmax=2000.0)
 
 # 校正強度（DRC minimal/soft/normal/strong 的概念：時間視窗長度決定校正看到多少房間殘響）
 #   mag = 幅度用的頻率相依視窗 (cycles, tmax s)；ep = 相位用的較短視窗 (cycles, tmax s)；post = 濾波器後振鈴截斷 (cycles)
@@ -108,7 +111,12 @@ def _extra_params(s):
         ep = (float(s.get("ep_cycles", 4.0)), float(s.get("ep_tmax_ms", 30.0)) / 1000.0)
     if s.get("fd_trunc"):
         pre, post = float(s.get("fd_pre_cycles", 6.0)), float(s.get("fd_post_cycles", 15.0))
-    return dict(mag_window=mag, ep_window=ep, fd_pre_cycles=pre, fd_post_cycles=post, headroom_mode=s.get("headroom_mode", "原本"))
+    return dict(mag_window=mag, ep_window=ep, fd_pre_cycles=pre, fd_post_cycles=post, headroom_mode=s.get("headroom_mode", "原本"),
+                xo_phase=bool(s.get("xo_phase", False)), xo_hz=float(s.get("xo_hz", 0.0)),
+                vba=bool(s.get("vba", False)), vba_fc=float(s.get("vba_fc", 120.0)),
+                ap_match=bool(s.get("ap_match", False)), ap_q=float(s.get("ap_q", 10.0)),
+                ap_rev=bool(s.get("ap_rev", True)), ap_pre_db=float(s.get("ap_pre_db", -30.0)),
+                ap_fmax=float(s.get("ap_fmax", 2000.0)))
 
 
 def rt60(ir, fs):
@@ -134,11 +142,17 @@ def rt60_band(ir, fs, fc):
 
 
 class Analysis:
-    def __init__(self, meas, both, fs, mic_cal=None, nfft=1 << 18, progress=None):
+    def __init__(self, meas, both, fs, mic_cal=None, nfft=1 << 18, progress=None, cal_minphase=False):
         self.fs, self.nfft = fs, nfft
         self.f = rfftfreq(nfft, 1 / fs)
         self.base = make_params()
         self.cal = R.load_curve(mic_cal) if mic_cal else None
+        # added: the calibration's minimum-phase version also corrects the mic's phase (default: magnitude only)
+        self.cal_minphase = bool(cal_minphase and self.cal is not None)
+        self._calph = None
+        if self.cal_minphase:
+            lm = np.log(np.maximum(10 ** (R.curve_at(self.f, self.cal) / 20), 1e-6))
+            self._calph = np.exp(-1j * R.minphase_phase(lm, nfft))
         self.meas, self.both = meas, both
         self.data = {}
         for ch in ("L", "R"):
@@ -146,6 +160,8 @@ class Analysis:
                 progress(f"分析{'左' if ch == 'L' else '右'}喇叭…")
             pos = sorted(meas[ch])
             f, Hs = R.analyse([meas[ch][p] for p in pos], fs, nfft, self.base, self.cal)
+            if self._calph is not None:
+                Hs = Hs * self._calph[None, :]
             d = R.prep(f, Hs, self.base)
             d["pos"] = pos
             self.data[ch] = d
@@ -170,6 +186,8 @@ class Analysis:
             for ch in ("L", "R"):
                 pos = sorted(self.meas[ch])
                 f, Hs = R.analyse([self.meas[ch][q] for q in pos], self.fs, self.nfft, a, self.cal)
+                if self._calph is not None:
+                    Hs = Hs * self._calph[None, :]
                 d = R.prep(f, Hs, self.base)
                 d["pos"] = pos
                 out[ch] = d
@@ -216,6 +234,8 @@ class Analysis:
                 H = R.fdw_spectrum(R.crop(ir, start, Lw), pre, fs, self.nfft, b.cycles, b.tmax)
                 if self.cal is not None:
                     H = H / (10 ** (R.curve_at(self.f, self.cal) / 20))
+                    if self._calph is not None:
+                        H = H * self._calph
                 return H
             c = dict(pos=pos, dT=pkR - pkL, HL=sp(irL), HR=sp(irR), tau=pre / fs)
             if pos in self.both:
@@ -494,6 +514,10 @@ class Analysis:
         mimo_used = False
         if getattr(p, "mimo", False):
             hs, hx, mimo_used = self._mimo(p, hs, info)
+        phase_info = None
+        if any(getattr(p, k, False) for k in ("xo_phase", "vba", "ap_match")):   # added: all-pass / VBA steps
+            import roomcorr_phase as PH
+            hs, hx, phase_info = PH.phase_stage(self, p, hs, hx, nfft)
         shift = {"L": 0, "R": 0}
         if p.time_align and self.center:
             dT = self.center["dT"]
@@ -556,7 +580,8 @@ class Analysis:
         return SimpleNamespace(h={c: hs[c] * scale for c in "LR"}, hx={k: v * scale for k, v in hx.items()},
                                scale=scale, shift=shift, per=per, comb=comb, tgt_rel=tgt_rel, params=p, Ft=Ft, Fx=Fx,
                                mimo_used=mimo_used, mimo_stats=mimo_stats, info=info, modal_used=modal_used,
-                               decay=self._decay_stats(hs, hx) if modal_used else None, risk=risk)
+                               decay=self._decay_stats(hs, hx) if modal_used else None, risk=risk,
+                               phase_info=phase_info)
 
     def _decay_stats(self, hs, hx):
         """Predicted low-frequency ringing at the centre position, before and after the filters:
@@ -709,6 +734,12 @@ class Analysis:
             extra.append(f"頻率相依後振鈴截斷 {post:g} 週期")
         if extra:
             out.append("新增功能：" + "、".join(extra))
+        pi = getattr(ds, "phase_info", None)
+        if pi:
+            for ln in pi["log"]:
+                out.append("相位工具：" + ln)
+        if getattr(self, "cal_minphase", False):
+            out.append("麥克風校正：使用最小相位版本（同時修正麥克風相位）")
         return out
 
 
