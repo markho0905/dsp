@@ -1,0 +1,348 @@
+"""roomcorr_phase.py - excess-phase tools added from the "all-pass phase matching" notes.
+
+Everything here is optional and only used when the matching setting is switched on:
+  * excess_phase_curves : L / R excess phase with a long rectangular window, first peak moved to t = 0
+  * allpass sections    : 2nd-order (f0, Q) and 1st-order (f0) digital all-pass, normal or time-reversed
+  * match_lr            : fit all-pass sections that bring the L and R excess phase together (high Q allowed,
+                          normal or time-reversed, opposing pairs), every section checked for audible pre-echo
+  * crossover_fit       : find the all-pass that models a speaker's crossover phase and undo it (time-reversed)
+  * vba_search          : virtual bass array - a delayed, inverted, low-passed copy that cancels the first
+                          strong low-frequency reflection, delay and gain searched on the measurements
+"""
+import numpy as np
+from scipy import optimize, signal
+from scipy.fft import irfft, rfft, rfftfreq
+
+import roomcorr as R
+import roomcorr_guard as G
+
+TINY = 1e-12
+
+
+# ------------------------------------------------------------------ all-pass sections
+def ap_coeffs(sec, fs):
+    """sec = dict(f=, q=, order=1|2, rev=bool).  Returns (b, a) of the causal all-pass."""
+    f0 = float(np.clip(sec["f"], 1.0, 0.49 * fs))
+    if int(sec.get("order", 2)) == 1:
+        t = np.tan(np.pi * f0 / fs)
+        c = (t - 1) / (t + 1)
+        return np.array([c, 1.0]), np.array([1.0, c])
+    w0 = 2 * np.pi * f0 / fs
+    al = np.sin(w0) / (2 * max(float(sec.get("q", 0.707)), 0.05))
+    a0 = 1 + al
+    a = np.array([1.0, -2 * np.cos(w0) / a0, (1 - al) / a0])
+    return a[::-1].copy(), a
+
+
+def ap_response(secs, f, fs):
+    """Complex response of a cascade of sections; time-reversed ones contribute the conjugate (opposite phase,
+    the same magnitude 1) - realised later as an anti-causal FIR part before the main peak."""
+    H = np.ones(len(f), complex)
+    z = np.exp(-2j * np.pi * np.asarray(f) / fs)
+    for s in secs:
+        b, a = ap_coeffs(s, fs)
+        h = np.polyval(b[::-1], z) / np.polyval(a[::-1], z)
+        H *= np.conj(h) if s.get("rev") else h
+    return H
+
+
+def ap_phase_deg(secs, f, fs):
+    return np.degrees(np.unwrap(np.angle(ap_response(secs, f, fs)))) if secs else np.zeros(len(f))
+
+
+def ring_ms(sec):
+    """Time for a section's impulse response to decay by ~60 dB (ms)."""
+    q = 0.5 if int(sec.get("order", 2)) == 1 else float(sec.get("q", 0.707))
+    return 1000.0 * 6.9 * max(q, 0.5) / (np.pi * max(float(sec["f"]), 1.0))
+
+
+def ap_fir(secs, fs, nfft, peak):
+    """FIR of the cascade with its main arrival at sample `peak` (room before it for time-reversed sections)."""
+    f = rfftfreq(nfft, 1 / fs)
+    return irfft(ap_response(secs, f, fs) * np.exp(-2j * np.pi * f * peak / fs), nfft)
+
+
+def apply_sections(h, secs, fs, nfft, taps):
+    """Convolve a filter with the sections (causal ones after its peak, reversed ones before it)."""
+    if not secs:
+        return h
+    f = rfftfreq(nfft, 1 / fs)
+    y = irfft(rfft(h, nfft) * ap_response(secs, f, fs), nfft)[:taps]
+    k = max(taps // 20, 1)
+    y[-k:] *= 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
+    return y
+
+
+def pre_echo_db(secs, fs, peak_ms=60.0):
+    """Masked (audible) pre-ringing of the sections' FIR, dB; -300 when there is none (only causal sections)."""
+    rev = [s for s in secs if s.get("rev")]
+    if not rev:
+        return -300.0
+    peak = int(peak_ms * 1e-3 * fs)
+    n = 1 << int(np.ceil(np.log2(peak + int(0.4 * fs))))
+    h = ap_fir(rev, fs, n, peak)[:peak + int(0.3 * fs)]
+    return G.masked_preringing(h, peak, fs)[0]
+
+
+# ------------------------------------------------------------------ excess phase with a long window
+GRID = np.geomspace(20.0, 20000.0, 600)
+
+
+def _long_spectrum(ir, fs, nfft, win_ms):
+    """Spectrum of a rectangular window of win_ms after the first peak, the peak moved to t = 0
+    (sub-sample: the linear phase of the fractional peak position is removed too)."""
+    ir = np.asarray(ir, float)
+    p = int(np.argmax(np.abs(ir)))
+    frac = frac_peak(ir, p)
+    pre = int(0.002 * fs)
+    n = int(win_ms * 1e-3 * fs)
+    seg = R.crop(ir, p - pre, pre + n)
+    k = max(int(0.002 * fs), 1)                       # 2 ms half-cosine at the end only (still "rectangular")
+    seg[-k:] *= 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
+    f = rfftfreq(nfft, 1 / fs)
+    return f, rfft(seg, nfft) * np.exp(2j * np.pi * f * (pre + frac) / fs)
+
+
+def frac_peak(x, p):
+    """Fractional offset (-0.5..0.5) of the true peak around integer peak p (parabolic on |x|)."""
+    if p <= 0 or p >= len(x) - 1:
+        return 0.0
+    a, b, c = abs(x[p - 1]), abs(x[p]), abs(x[p + 1])
+    den = a - 2 * b + c
+    return float(np.clip(0.5 * (a - c) / den, -0.5, 0.5)) if den else 0.0
+
+
+def excess_of(f, H, nfft, smooth=1 / 12):
+    """Excess phase (rad, unwrapped) of a spectrum: measured phase minus minimum phase of its magnitude."""
+    mag = np.sqrt(R.oct_smooth(np.abs(H) ** 2, smooth))
+    mag = np.maximum(mag, 1e-5 * mag.max())
+    E = R.oct_smooth(H * np.exp(-1j * R.minphase_phase(np.log(mag), nfft)), smooth)
+    return np.unwrap(np.angle(E))
+
+
+def excess_phase_curves(an, win_ms=None, cal_minphase=False, nfft=1 << 17):
+    """{ 'f': grid, 'L': deg, 'R': deg, 'avg': deg, 'dev': R - L (deg, wrapped), 'flag': [(f_lo, f_hi, max_dev)] }
+    averaged over every position measured for both speakers (circular mean of the per-position excess phase).
+    Window: L 500 ms, R 1000 ms by default (the notes' setting); win_ms=(l, r) overrides it."""
+    fs = an.fs
+    wl, wr = win_ms or (500.0, 1000.0)
+    out = {"f": GRID}
+    f = None
+    for ch, w in (("L", wl), ("R", wr)):
+        acc = np.zeros(len(GRID), complex)
+        for pos in sorted(an.meas[ch]):
+            f, H = _long_spectrum(an.meas[ch][pos], fs, nfft, w)
+            H = H / cal_response(an, f, nfft, cal_minphase)
+            ep = excess_of(f, H, nfft)
+            acc += np.exp(1j * np.interp(GRID, f, ep))
+        out[ch] = np.degrees(np.unwrap(np.angle(acc)))
+    _finish(out)
+    return out
+
+
+def _finish(out, thresh=30.0):
+    d = (out["R"] - out["L"] + 180.0) % 360.0 - 180.0
+    out["dev"] = d
+    out["avg"] = np.degrees(np.unwrap(np.angle(np.exp(1j * np.radians(out["L"])) + np.exp(1j * np.radians(out["R"])))))
+    out["flag"] = deviation_regions(out["f"], d, thresh)
+
+
+def deviation_regions(f, dev, thresh=30.0, fmin=20.0, fmax=20000.0):
+    """Frequency ranges where |dev| > thresh: [(f_lo, f_hi, worst_deg)]."""
+    m = (np.abs(dev) > thresh) & (f >= fmin) & (f <= fmax)
+    out, i = [], 0
+    while i < len(f):
+        if m[i]:
+            j = i
+            while j + 1 < len(f) and m[j + 1]:
+                j += 1
+            k = i + int(np.argmax(np.abs(dev[i:j + 1])))
+            out.append((float(f[i]), float(f[j]), float(dev[k])))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def cal_response(an, f, nfft, minphase=False):
+    """Mic calibration as a complex response: magnitude only (original) or its minimum-phase version."""
+    if an.cal is None:
+        return np.ones(len(f))
+    db = R.curve_at(f, an.cal)
+    mag = 10 ** (db / 20)
+    if not minphase:
+        return mag
+    return mag * np.exp(1j * R.minphase_phase(np.log(np.maximum(mag, 1e-6)), nfft))
+
+
+# ------------------------------------------------------------------ L/R all-pass matching
+def _wrap(x):
+    return (x + 180.0) % 360.0 - 180.0
+
+
+def match_lr(f, epL, epR, fs, f_lo=60.0, f_hi=2000.0, thresh=30.0, max_secs=4, q_max=10.0,
+             allow_rev=True, max_ring_ms=25.0, pre_db=-30.0, weight=None, prog=None):
+    """Greedy fit of all-pass sections (on L or R, normal or time-reversed) that minimise the weighted RMS of the
+    wrapped L/R excess-phase difference in [f_lo, f_hi].  Each accepted section is checked for audible pre-echo;
+    a time-reversed section that is over pre_db gets a lower Q (x0.8 steps) or is dropped.
+    Returns dict(L=[secs], R=[secs], before=rms_deg, after=rms_deg, worst_before, worst_after, log=[str])."""
+    f = np.asarray(f, float)
+    sel = (f >= f_lo) & (f <= f_hi)
+    fv = f[sel]
+    w = np.ones(len(fv)) if weight is None else np.asarray(weight, float)[sel]
+    w = w / (w.sum() + TINY)
+    L0, R0 = np.asarray(epL, float)[sel], np.asarray(epR, float)[sel]
+    secs = {"L": [], "R": []}
+    log = []
+
+    def resid(sL, sR):
+        return _wrap((R0 + ap_phase_deg(sR, fv, fs)) - (L0 + ap_phase_deg(sL, fv, fs)))
+
+    def cost(sL, sR):
+        e = resid(sL, sR)
+        return float(np.sqrt(np.sum(w * e ** 2)))
+
+    c0 = cost([], [])
+    worst0 = float(np.max(np.abs(resid([], [])))) if len(fv) else 0.0
+    cur = c0
+    for it in range(max_secs):
+        e = resid(secs["L"], secs["R"])
+        if not len(e) or np.max(np.abs(e)) <= thresh:
+            break
+        # centre the search on the worst remaining deviation
+        k = int(np.argmax(np.abs(e) * (w > 0)))
+        fc = fv[k]
+        best = None
+        for ch in "LR":
+            for rev in ((False, True) if allow_rev else (False,)):
+                for q0 in (0.7, 2.0, 5.0, min(9.0, q_max)):
+                    def obj(x, ch=ch, rev=rev):
+                        s = dict(f=float(np.exp(x[0])), q=float(np.exp(x[1])), order=2, rev=rev)
+                        if not (f_lo * 0.7 <= s["f"] <= f_hi * 1.3) or not (0.3 <= s["q"] <= q_max):
+                            return 1e9
+                        if rev and ring_ms(s) > max_ring_ms:
+                            return 1e9
+                        sL = secs["L"] + ([s] if ch == "L" else [])
+                        sR = secs["R"] + ([s] if ch == "R" else [])
+                        return cost(sL, sR)
+                    r = optimize.minimize(obj, [np.log(fc), np.log(q0)], method="Nelder-Mead",
+                                          options=dict(xatol=1e-3, fatol=1e-3, maxiter=200))
+                    if best is None or r.fun < best[0]:
+                        best = (r.fun, ch, dict(f=float(np.exp(r.x[0])), q=float(np.exp(r.x[1])), order=2, rev=rev))
+        if best is None or best[0] > cur * 0.97:
+            break
+        c, ch, s = best
+        if s["rev"]:                                  # audible pre-echo check, lower Q until it passes
+            while pre_echo_db(secs[ch] + [s], fs) > pre_db and s["q"] > 0.35:
+                s = dict(s, q=s["q"] * 0.8)
+            pe = pre_echo_db(secs[ch] + [s], fs)
+            if pe > pre_db:
+                log.append(f"{s['f']:.0f} Hz 時間反轉全通前回音 {pe:.0f} dB 過高，放棄")
+                break
+            sL = secs["L"] + ([s] if ch == "L" else [])
+            sR = secs["R"] + ([s] if ch == "R" else [])
+            c = cost(sL, sR)
+            if c > cur * 0.97:
+                break
+        secs[ch].append(s)
+        log.append(f"{'左' if ch == 'L' else '右'} {s['f']:.0f} Hz Q {s['q']:.2f}{'（時間反轉）' if s['rev'] else ''}："
+                   f"偏差 RMS {cur:.0f}° → {c:.0f}°")
+        cur = c
+        if prog:
+            prog(f"全通配對 {it + 1}")
+    worst1 = float(np.max(np.abs(resid(secs["L"], secs["R"])))) if len(fv) else 0.0
+    return dict(L=secs["L"], R=secs["R"], before=c0, after=cur, worst_before=worst0, worst_after=worst1, log=log)
+
+
+# ------------------------------------------------------------------ crossover phase
+def crossover_fit(f, ep_deg, fs, f_xo=0.0, weight=None):
+    """Fit the speaker's excess phase around its crossover with one all-pass (1st or 2nd order).
+    f_xo = 0 searches 300 Hz - 4 kHz.  Returns (section or None, rms_before, rms_after)."""
+    f = np.asarray(f, float)
+    lo, hi = (f_xo / 4, f_xo * 4) if f_xo > 0 else (100.0, 8000.0)
+    sel = (f >= lo) & (f <= hi)
+    fv, ep = f[sel], np.asarray(ep_deg, float)[sel]
+    w = np.ones(len(fv)) if weight is None else np.asarray(weight, float)[sel]
+    w = w / (w.sum() + TINY)
+
+    def c_of(s):
+        e = ep - ap_phase_deg([s], fv, fs)
+        e = e - np.sum(w * e)                         # a constant phase offset is not the crossover
+        return float(np.sqrt(np.sum(w * e ** 2)))
+    e0 = ep - np.sum(w * ep)
+    rms0 = float(np.sqrt(np.sum(w * e0 ** 2)))
+    best = (rms0, None)
+    centres = [f_xo] if f_xo > 0 else list(np.geomspace(300, 4000, 9))
+    for fc in centres:
+        for order in (1, 2):
+            for q0 in ((0.5,) if order == 1 else (0.5, 0.7, 1.2)):
+                def obj(x, order=order):
+                    s = dict(f=float(np.exp(x[0])), q=float(np.exp(x[1])), order=order)
+                    if not (lo <= s["f"] <= hi) or not (0.3 <= s["q"] <= 3.0):
+                        return 1e9
+                    return c_of(s)
+                r = optimize.minimize(obj, [np.log(fc), np.log(q0)], method="Nelder-Mead",
+                                      options=dict(xatol=1e-3, fatol=1e-3, maxiter=200))
+                if r.fun < best[0]:
+                    best = (r.fun, dict(f=float(np.exp(r.x[0])), q=float(np.exp(r.x[1])), order=order))
+    return best[1], rms0, best[0]
+
+
+# ------------------------------------------------------------------ VBA (virtual bass array)
+def vba_search(irs, fs, fc=120.0, t_range=(2.0, 40.0), g_range=(0.2, 1.0), late_ms=80.0, fmin=20.0, fmax=150.0):
+    """irs: corrected low-frequency impulse responses (one per position).  The VBA adds -g * LP(fc) * x(t - T)
+    to the speaker's signal.  Searches T (ms) and g for the lowest late energy (after late_ms) in fmin..fmax,
+    without making the smoothed magnitude less flat.  Returns dict(T_ms, g, fc, late_before, late_after,
+    flat_before, flat_after) or None when nothing helps by at least 1 dB."""
+    dec = max(int(fs // 1500), 1)
+    fsd = fs / dec
+    sos = signal.butter(4, min(400.0, 0.4 * fsd), fs=fs, output="sos")
+    xs = []
+    for ir in irs:
+        ir = np.asarray(ir, float)
+        p = int(np.argmax(np.abs(signal.sosfiltfilt(sos, ir))))
+        y = signal.sosfiltfilt(sos, ir)[max(p - int(0.01 * fs), 0):][::dec]
+        xs.append(y[:int(0.9 * fsd)])
+    n = 1 << int(np.ceil(np.log2(max(len(x) for x in xs) * 2)))
+    f = rfftfreq(n, 1 / fsd)
+    X = np.array([rfft(x, n) for x in xs])
+    b, a = signal.butter(2, fc, fs=fsd)
+    LP = signal.freqz(b, a, worN=f, fs=fsd)[1]
+    band = (f >= fmin) & (f <= fmax)
+    sob = signal.butter(2, [fmin, fmax], "bp", fs=fsd, output="sos")
+    k_late = int((0.01 + late_ms * 1e-3) * fsd)
+
+    def metrics(V):
+        Y = X * V[None, :]
+        y = irfft(Y, n)
+        yb = signal.sosfilt(sob, y, axis=1)
+        e = yb ** 2
+        late = 10 * np.log10(e[:, k_late:].sum(axis=1) / (e.sum(axis=1) + TINY) + 1e-20).mean()
+        m = 10 * np.log10(np.mean(np.abs(Y[:, band]) ** 2, axis=0) + TINY)
+        return float(late), float(np.std(m))
+    late0, flat0 = metrics(np.ones(len(f)))
+    best = None
+    for T in np.arange(t_range[0], t_range[1] + 1e-9, 0.5):
+        D = LP * np.exp(-2j * np.pi * f * T * 1e-3)
+        for g in np.arange(g_range[0], g_range[1] + 1e-9, 0.1):
+            late, flat = metrics(1 - g * D)
+            if flat > flat0 + 0.5:
+                continue
+            if best is None or late < best[0]:
+                best = (late, flat, T, g)
+    if best is None or best[0] > late0 - 1.0:
+        return None
+    return dict(T_ms=float(best[2]), g=float(best[3]), fc=float(fc), late_before=late0, late_after=best[0],
+                flat_before=flat0, flat_after=best[1])
+
+
+def vba_fir(v, fs, taps):
+    """delta - g * LP(fc) * delta(t - T) as an FIR of `taps` samples."""
+    x = np.zeros(taps)
+    x[0] = 1.0
+    T = v["T_ms"] * 1e-3 * fs
+    n = 1 << int(np.ceil(np.log2(taps * 2)))
+    f = rfftfreq(n, 1 / fs)
+    b, a = signal.butter(2, v["fc"], fs=fs)
+    LP = signal.freqz(b, a, worN=f, fs=fs)[1]
+    return irfft(rfft(x, n) * (1 - v["g"] * LP * np.exp(-2j * np.pi * f * T / fs)), n)[:taps]
