@@ -309,6 +309,11 @@ class AdvancedDialog(QDialog):
         self.g_pre = QCheckBox("混合相位預振鈴上限：可聽的預振鈴超過時縮小相位修正（依頻段的遮蔽時間判斷）")
         self.g_pre.setChecked(bool(s.get("guard_pre", False)))
         self.g_pre_db = dsp(-60, -10, s.get("guard_pre_db", -30.0), " dB", 1)
+        self.g_pre_bands = QCheckBox("　分頻段縮小（只削超過上限的頻段，其他頻段保留完整相位修正）")
+        self.g_pre_bands.setChecked(bool(s.get("guard_pre_bands", False)))
+        self.g_pre_self = QCheckBox("也檢查濾波器本身的預振鈴（耳朵不在量測點時，房間抵消不一定成立）")
+        self.g_pre_self.setChecked(bool(s.get("guard_pre_self", False)))
+        self.g_pre_self_db = dsp(-60, -6, s.get("guard_pre_self_db", -20.0), " dB", 1)
         self.g_bass = QCheckBox("低頻只削不補（在喇叭本身的低頻極限以下）")
         self.g_bass.setChecked(bool(s.get("guard_bass", False)))
         self.g_bass_hz = dsp(0, 100, s.get("guard_bass_hz", 0.0), " Hz", 5)
@@ -322,6 +327,9 @@ class AdvancedDialog(QDialog):
         f.addRow("── 保護機制（選用，預設關閉）──", QLabel(""))
         f.addRow("", self.g_pre)
         f.addRow("　預振鈴上限（建議 −30）", self.g_pre_db)
+        f.addRow("", self.g_pre_bands)
+        f.addRow("", self.g_pre_self)
+        f.addRow("　濾波器本身的預振鈴上限（建議 −20）", self.g_pre_self_db)
         f.addRow("", self.g_bass)
         f.addRow("　只削不補的頻率（0＝自動偵測）", self.g_bass_hz)
         f.addRow("", self.g_slope_on)
@@ -371,7 +379,9 @@ class AdvancedDialog(QDialog):
                                   mimo_fmax=self.mimo_fmax.value(), mimo_support=self.mimo_sup.value() / 100.0,
                                   mimo_mode=self.mimo_mode.currentData(), modal_t60=self.modal_t60.value(),
                                   modal_fmax=self.modal_fmax.value(), guard_pre=self.g_pre.isChecked(),
-                                  guard_pre_db=self.g_pre_db.value(), guard_bass=self.g_bass.isChecked(),
+                                  guard_pre_db=self.g_pre_db.value(), guard_pre_bands=self.g_pre_bands.isChecked(),
+                                  guard_pre_self=self.g_pre_self.isChecked(),
+                                  guard_pre_self_db=self.g_pre_self_db.value(), guard_bass=self.g_bass.isChecked(),
                                   guard_bass_hz=self.g_bass_hz.value(), guard_slope_on=self.g_slope_on.isChecked(),
                                   guard_slope=self.g_slope.value(), guard_soft=self.g_soft.isChecked(),
                                   guard_confidence=self.g_conf.isChecked(),

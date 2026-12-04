@@ -183,6 +183,8 @@ class Model:
             md, mx = T.modal_decay(irsum, self.an.fs)
             out["decay_med"], out["decay_max"] = md, mx
             out["c50"], out["d50"] = T.clarity(irsum, self.an.fs)
+            for k, v in T.iccc(irs["L"], irs["R"], self.an.fs).items():
+                out[f"iccc_{k}"] = v
             for fc in (125, 500, 2000):
                 out[f"t20_{fc}"] = T.schroeder_rt(irsum, self.an.fs, fc)
         return out
@@ -388,7 +390,9 @@ def metrics_table(before, after):
             ("群延遲起伏 30–300 Hz（左）", "gd_L", "ms"), ("群延遲起伏 30–300 Hz（右）", "gd_R", "ms"),
             ("低頻衰減 30–250 Hz 降 20 dB（中位）", "decay_med", "ms"), ("低頻衰減（最長）", "decay_max", "ms"),
             ("RT（T20）125 Hz", "t20_125", "s"), ("RT（T20）500 Hz", "t20_500", "s"), ("RT（T20）2 kHz", "t20_2000", "s"),
-            ("清晰度 C50", "c50", "dB"), ("清晰度 D50", "d50", "%")]
+            ("清晰度 C50", "c50", "dB"), ("清晰度 D50", "d50", "%"),
+            ("左右相關性 ICCC 0–10 ms", "iccc_10", "%"), ("左右相關性 ICCC 0–20 ms", "iccc_20", "%"),
+            ("左右相關性 ICCC 0–80 ms", "iccc_80", "%"), ("左右相關性 ICCC 80 ms 後", "iccc_late", "%")]
     out = []
     for name, k, u in rows:
         if k not in before or k not in after:

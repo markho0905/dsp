@@ -124,6 +124,42 @@ def clarity(ir, fs, ms=50.0):
     return 10 * np.log10(early / late), 100 * early / (early + late)
 
 
+def iccc(ir_l, ir_r, fs, windows_ms=(10.0, 20.0, 80.0), late_ms=(80.0, 500.0), lag_ms=1.0, pre_ms=1.0):
+    """Inter-channel cross-correlation of the left and right speaker responses at the listening position (the idea
+    of Acourate's ICCC/IACC figure; its own formula is not published).
+
+    Each response is cut from pre_ms before its own direct sound, so the arrival-time difference between the
+    speakers does not count (it is shown separately).  For each early window [0, T] and the late part, the
+    result is the largest normalised cross-correlation within +/- lag_ms, in percent.  Only same-polarity
+    similarity counts: an inverted response scores low instead of 100 %.  Acourate's goal: > 80 % in the first 10 ms.
+    Returns {"10": %, "20": %, "80": %, "late": %}."""
+    def cut(x):
+        x = np.asarray(x, float)
+        p = _peak(x)
+        return x[max(p - int(pre_ms / 1000 * fs), 0):]
+    a, b = cut(ir_l), cut(ir_r)
+    n = min(len(a), len(b))
+    a, b = a[:n], b[:n]
+    L = int(lag_ms / 1000 * fs)
+    p0 = int(pre_ms / 1000 * fs)
+
+    def ncc(x, y):
+        den = np.sqrt(float(np.sum(x ** 2)) * float(np.sum(y ** 2)))
+        if den <= TINY:
+            return float("nan")
+        c = signal.correlate(x, y, mode="full", method="fft")
+        mid = len(y) - 1
+        seg = c[max(mid - L, 0):mid + L + 1]
+        return 100.0 * max(float(seg.max()), 0.0) / den
+    out = {}
+    for T in windows_ms:
+        k = min(p0 + int(T / 1000 * fs), n)
+        out[f"{T:g}"] = ncc(a[:k], b[:k])
+    k0, k1 = p0 + int(late_ms[0] / 1000 * fs), min(p0 + int(late_ms[1] / 1000 * fs), n)
+    out["late"] = ncc(a[k0:k1], b[k0:k1]) if k1 - k0 > 2 * L + 1 else float("nan")
+    return out
+
+
 def modal_decay(ir, fs, f1=30.0, f2=250.0, drop=20.0):
     """Median and worst time (ms) for third-octave bands between f1 and f2 to fall `drop` dB (Schroeder)."""
     x = np.asarray(ir, float)
