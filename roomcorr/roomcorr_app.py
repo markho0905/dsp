@@ -155,6 +155,7 @@ class AudioDialog(QDialog):
                   "block": self.cb_block.currentData(), "match": self.match.isChecked(), "trim": self.trim.value()})
         self.win.engine.level_match = a["match"]
         self.win.engine.gain_db = a["trim"] / 10
+        self.win.engine.ch_gain_db = [a.get("trim_l", 0) / 10, a.get("trim_r", 0) / 10]
         self.win.save_cfg()
         self.win.update_device_card()
 
@@ -486,6 +487,7 @@ class MainWindow(QMainWindow):
                 print("ignoring unreadable session", last, e)
         self.engine.level_match = self.acfg["match"]
         self.engine.gain_db = self.acfg["trim"] / 10
+        self.engine.ch_gain_db = [self.acfg.get("trim_l", 0) / 10, self.acfg.get("trim_r", 0) / 10]
         self.goto("measure")
         self.refresh_all()
         self.statusBar().setStyleSheet(f"color:{MUTED};background:{BG};")
@@ -643,7 +645,7 @@ class MainWindow(QMainWindow):
         saved = json.loads(c.value("acfg", "{}") or "{}")
         a_in = saved.get("in") or first([n for _, n in ins], ("blackhole",)) or (ins[0][1] if ins else "")
         a_out = saved.get("out") or next((n for n in self.out_devices), "")
-        self.acfg = dict(rate=48000, block=1024, trim=0, match=True)
+        self.acfg = dict(rate=48000, block=1024, trim=0, match=True, trim_l=0, trim_r=0)
         self.acfg.update(saved)
         self.acfg.update({"in": a_in, "out": a_out})
         saved = json.loads(c.value("mcfg", "{}") or "{}")
@@ -749,6 +751,12 @@ class MainWindow(QMainWindow):
         self.a_toggle.setText("校正 關閉" if self.enabled else "校正 開啟")
         for sid, a in self.slot_actions.items():
             a.setChecked(sid == self.slot)
+
+    def set_balance(self, left_db, right_db):
+        """Left / right speaker level (dB, 0 = unchanged); takes effect at once and is remembered."""
+        self.acfg["trim_l"], self.acfg["trim_r"] = int(round(left_db * 10)), int(round(right_db * 10))
+        self.engine.ch_gain_db = [self.acfg["trim_l"] / 10, self.acfg["trim_r"] / 10]
+        self.save_cfg()
 
     def update_device_card(self):
         self.device_card.name.setText(self.acfg["out"] or "（未選擇）")
@@ -888,6 +896,7 @@ class MainWindow(QMainWindow):
             self.engine._cur = None
             self.engine.level_match = a["match"]
             self.engine.gain_db = a["trim"] / 10
+            self.engine.ch_gain_db = [a.get("trim_l", 0) / 10, a.get("trim_r", 0) / 10]
             self.apply_selection()
             self.engine.start(in_id, out_id)
             self.save_cfg()

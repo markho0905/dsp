@@ -860,12 +860,49 @@ class ExportPage(QWidget):
         self.lb_listen.setStyleSheet(f"color:{MUTED};font-size:12px;")
         c.v.addWidget(self.lb_listen)
         root.addWidget(c, 0)
+
+        # added: left / right speaker level (balance).  0 dB on both = original behaviour.
+        c = Card("左右喇叭音量")
+        self.bal = []
+        for key, text in (("trim_l", "左喇叭"), ("trim_r", "右喇叭")):
+            sl = LabeledSlider(text, -20.0, 6.0, win.acfg.get(key, 0) / 10, step=0.1)
+            sl.valueChanged.connect(self.on_balance)
+            self.bal.append(sl)
+            c.v.addWidget(sl)
+        row = QHBoxLayout()
+        b0 = GradientButton("左右歸零", "outline")
+        b0.clicked.connect(self.reset_balance)
+        self.lb_bal = QLabel("")
+        self.lb_bal.setWordWrap(True)
+        self.lb_bal.setStyleSheet(f"color:{MUTED};font-size:12px;")
+        row.addWidget(b0)
+        row.addWidget(self.lb_bal, 1)
+        c.v.addLayout(row)
+        root.addWidget(c, 0)
+        self._bal_text()
         root.addStretch(1)
         win.settingsChanged.connect(self.sync)
         win.stateChanged.connect(self.sync)
         win.designChanged.connect(self.sync)
         win.designChanged.connect(self.on_design)
         self.sync()
+
+    # ---- left / right level
+    def on_balance(self, _v=None):
+        self.win.set_balance(self.bal[0].value(), self.bal[1].value())
+        self._bal_text()
+
+    def reset_balance(self):
+        for sl in self.bal:
+            sl.set(0.0)
+        self.on_balance()
+
+    def _bal_text(self):
+        l, r = self.bal[0].value(), self.bal[1].value()
+        msg = "拖動即時生效（播放中、Bypass 都適用），會自動記住；不影響匯出的濾波器檔案。"
+        if max(l, r) > 0:
+            msg += f"  ⚠ 調高 {max(l, r):+.1f} dB 可能削波，請留意輸出音量表。"
+        self.lb_bal.setText(msg)
 
     # ---- audition of the designed (unsaved) filter
     def on_listen(self, on):
