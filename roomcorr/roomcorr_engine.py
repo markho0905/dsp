@@ -158,6 +158,8 @@ class Engine:
         self.n_out = 2
         self.level_match = True
         self.gain_db = 0.0
+        self.ch_gain_db = [0.0, 0.0]   # added: per-speaker level trim (L, R) in dB; 0 = original behaviour
+        self._chg_prev = np.ones(2)
         self.peak = np.zeros(2)
         self.clipped = False
         self.xruns = 0
@@ -272,6 +274,11 @@ class Engine:
         g = 10 ** (self.gain_db / 20)
         y = y * np.linspace(self._g_prev, g, len(x))[:, None]
         self._g_prev = g
+        cg = 10 ** (np.asarray(self.ch_gain_db, float)[:2] / 20)
+        if np.any(cg != 1.0) or np.any(self._chg_prev != 1.0):     # untouched (exactly) when both trims are 0 dB
+            y[:, :2] = y[:, :2] * (self._chg_prev[None, :] + (cg - self._chg_prev)[None, :]
+                                   * np.linspace(0.0, 1.0, len(x))[:, None])
+            self._chg_prev = cg
         pk = np.abs(y).max(axis=0)
         self.peak = np.maximum(pk, self.peak * 0.9)
         if pk.max() > 1.0:
