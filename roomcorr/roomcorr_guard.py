@@ -19,6 +19,12 @@ Each stage only ever makes the correction gentler.  They run inside roomcorr.des
                  at every position (acoustic_preringing).  A plain "energy before the peak" ratio of the filter
                  alone is dominated by low frequencies, where tens of ms of pre-response are masked, and it counts
                  pre-response that only cancels the room's own late energy.
+   per band    - optional (limit_preringing_bands): after the single common scale is found, each octave band
+                 tries to take back its own share of the excess-phase correction, so a band that pre-rings no longer
+                 costs the correction in the bands that are fine (never worse than the single scale).
+   filter self - optional: the filter's own masked pre-ringing (masked_preringing on the FIR alone) must also stay
+                 under a second, looser limit.  The acoustic check lets pre-response that cancels the room at the
+                 measured seats pass, but an ear a few cm away does not get that cancellation.
 """
 import numpy as np
 from scipy import signal
@@ -181,17 +187,98 @@ def limit_preringing(build, metric, max_pre_db, scales=(1.0, 0.8, 0.64, 0.5, 0.4
     return h, 0.0, before, after, worst
 
 
+def acoustic_preringing_bands(h, Hs, lag, pre, fs, nfft, tail_s=0.4):
+    """Per octave band, the worst masked pre-ringing over all measured positions of filter x room
+    (see acoustic_preringing).  Returns {fc: dB}."""
+    from scipy.fft import irfft, rfft
+    Fh = rfft(np.asarray(h, float), nfft)
+    n = lag + pre + int(tail_s * fs)
+    worst = {}
+    for H in Hs:
+        _, per = masked_preringing(irfft(H * Fh, nfft)[:n], lag + pre, fs)
+        for fc, v in per.items():
+            worst[fc] = max(worst.get(fc, -300.0), v)
+    return worst
+
+
 def acoustic_preringing(h, Hs, lag, pre, fs, nfft, tail_s=0.4):
     """Masked pre-ringing of what the listener gets: every measured position's spectrum (aligned with `pre`
     samples before its direct sound) times the filter whose main arrival is at `lag`.  Pre-response of the filter
     that cancels the room's own late energy does not count; pre-response that survives at the seat does.
     Returns (worst_dB over positions and bands, band of the worst)."""
-    from scipy.fft import irfft, rfft
-    Fh = rfft(np.asarray(h, float), nfft)
-    n = lag + pre + int(tail_s * fs)
-    worst, band = -300.0, None
-    for H in Hs:
-        v, per = masked_preringing(irfft(H * Fh, nfft)[:n], lag + pre, fs)
-        if v > worst:
-            worst, band = v, max(per, key=per.get)
-    return worst, band
+    per = acoustic_preringing_bands(h, Hs, lag, pre, fs, nfft, tail_s)
+    if not per:
+        return -300.0, None
+    band = max(per, key=per.get)
+    return per[band], band
+
+
+# ------------------------------------------------------------------ 5b. per-band excess-phase scaling
+SCALE_LADDER = (1.0, 0.8, 0.64, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0)
+
+
+def band_weights(f, bands=PRE_BANDS):
+    """Partition of unity over log frequency: one triangular weight per band centre (the end bands hold flat
+    below the first and above the last centre).  scale(f) = scales @ band_weights(f)."""
+    lf = np.log2(np.maximum(np.asarray(f, float), 1e-3))
+    c = np.log2(np.asarray(bands, float))
+    W = np.empty((len(bands), len(lf)))
+    for k in range(len(bands)):
+        e = np.zeros(len(bands))
+        e[k] = 1.0
+        W[k] = np.interp(lf, c, e)
+    return W
+
+
+def limit_preringing_bands(build, margins, active, bands=PRE_BANDS, ladder=SCALE_LADDER, weight=None):
+    """Per-band version of limit_preringing.
+
+    build(scales) -> FIR, where scales[k] multiplies the excess-phase correction around bands[k];
+    margins(h) -> {fc: dB above the limit} (<= 0 everywhere means acceptable);
+    active: indices of the bands where the excess-phase correction acts (the others follow the nearest active
+    band); weight[k]: how much correction band k carries (raised first).
+
+    1. Common descent: all active bands step down `ladder` together until acceptable, exactly like
+       limit_preringing, so the result is never worse than the single-scale guard.
+    2. Per-band ascent: each band in turn tries to step back up one rung at a time and keeps the step while the
+       filter stays acceptable.  Bands whose phase correction does not cause the pre-ringing get it back.
+    All active bands at 0 is minimum phase and always accepted.  Returns (h, scales, margins_before, margins_after)."""
+    nb = len(bands)
+    active = sorted(set(int(i) for i in active))
+    if not active:
+        s = np.ones(nb)
+        h = build(s)
+        m = margins(h)
+        return h, s, m, m
+    nearest = [min(active, key=lambda a: abs(a - i)) for i in range(nb)]
+    level = np.zeros(nb, int)
+    top = len(ladder) - 1
+
+    def scales(lv):
+        return np.array([ladder[lv[nearest[i]]] for i in range(nb)])
+
+    def ok(m):
+        return all(v <= 0 for v in m.values())
+    h = build(scales(level))
+    m0 = m = margins(h)
+    while not ok(m) and level[active[0]] < top:          # 1. common descent
+        for i in active:
+            level[i] += 1
+        h = build(scales(level))
+        m = margins(h)
+    if not ok(m):                                         # even minimum phase fails: nothing to gain
+        return h, scales(level), m0, m
+    order = sorted(active, key=lambda i: -(weight[i] if weight is not None else 1.0))
+    improved = True
+    while improved:                                       # 2. per-band ascent
+        improved = False
+        for i in order:
+            if level[i] == 0:
+                continue
+            trial = level.copy()
+            trial[i] -= 1
+            ht = build(scales(trial))
+            mt = margins(ht)
+            if ok(mt):
+                level, h, m, improved = trial, ht, mt, True
+    return h, scales(level), m0, m

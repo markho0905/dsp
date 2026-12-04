@@ -439,16 +439,62 @@ def design_filter(f, d, fs, nfft, a, common_ref):
         def build(scale):
             return np.roll(irfft(np.exp(logm + 1j * (mph - scale * phi)), nfft), lag)
         lim = float(getattr(a, "guard_pre_db", -30.0))
-        if getattr(a, "guard_pre", False) and mode == "mixed" and np.any(phi) and lim < 0:
+        use_ac = bool(getattr(a, "guard_pre", False)) and lim < 0
+        use_self = bool(getattr(a, "guard_pre_self", False))
+        lim_self = float(getattr(a, "guard_pre_self_db", -20.0))
+        if (use_ac or use_self) and mode == "mixed" and np.any(phi):
             Hs = d.get("Hs")
-            if Hs is not None and len(Hs):          # what the seats get (Hs are aligned 5 ms before the direct sound)
-                metric = lambda hh: G.acoustic_preringing(hh, Hs, lag, int(0.005 * fs), fs, nfft)  # noqa: E731
+            seats = Hs is not None and len(Hs) > 0
+
+            def acoustic(hh):          # what the seats get (Hs are aligned 5 ms before the direct sound)
+                if seats:
+                    return G.acoustic_preringing_bands(hh, Hs, lag, int(0.005 * fs), fs, nfft)
+                return G.masked_preringing(hh, lag, fs)[1]
+
+            def own(hh):               # the filter alone: an ear off the measured seats gets no cancellation
+                return G.masked_preringing(hh, lag, fs)[1]
+
+            # Pre-ringing that the minimum-phase filter (no excess-phase correction) already has is not caused by
+            # the phase correction and cannot be removed by scaling it, so a band's limit is never stricter than
+            # that floor + 1 dB.  Without this, one band with a high floor would wipe out all phase correction.
+            h_min = build(0.0)[:a.taps]
+            floor_ac = acoustic(h_min) if use_ac else {}
+            floor_self = own(h_min) if use_self else {}
+
+            def margins(hh):           # dB over the limit per band, the stricter of the enabled checks
+                m = {}
+                if use_ac:
+                    m = {fc: v - max(lim, floor_ac.get(fc, -300.0) + 1.0) for fc, v in acoustic(hh).items()}
+                if use_self:
+                    for fc, v in own(hh).items():
+                        m[fc] = max(m.get(fc, -300.0), v - max(lim_self, floor_self.get(fc, -300.0) + 1.0))
+                return m
+
+            def worst(per):
+                return (max(per.values()), max(per, key=per.get)) if per else (-300.0, None)
+            h_full = build(1.0)[:a.taps]
+            if getattr(a, "guard_pre_bands", False):
+                W = G.band_weights(f)
+                active = [k for k in range(len(G.PRE_BANDS)) if np.max(np.abs(phi) * W[k]) > 1e-3]
+                wts = np.array([float(np.sum(np.abs(phi) * W[k])) for k in range(len(G.PRE_BANDS))])
+                _, sv, _, _ = G.limit_preringing_bands(lambda v: build(v @ W)[:a.taps], margins, active, weight=wts)
+                sc_f = sv @ W
+                guard.update(pre_scales={G.PRE_BANDS[k]: float(sv[k]) for k in active},
+                             pre_scale=float(min(sv[k] for k in active)) if active else 1.0)
             else:
-                metric = lambda hh: (lambda r: (r[0], max(r[1], key=r[1].get)))(G.masked_preringing(hh, lag, fs))  # noqa: E731
-            h, sc, pre0, pre1, wb = G.limit_preringing(lambda s_: build(s_)[:a.taps], metric, float(lim))
-            phi = phi * sc
-            h = build(sc)
-            guard.update(pre_scale=sc, pre_before=pre0, pre_after=pre1, pre_band=wb)
+                _, sc, _, _, _ = G.limit_preringing(lambda s_: build(s_)[:a.taps], lambda hh: worst(margins(hh)), 0.0)
+                sc_f = sc
+                guard.update(pre_scale=float(sc))
+            h = build(sc_f)
+            phi = phi * sc_f
+            h_cut = h[:a.taps]
+            main = acoustic if use_ac else own
+            b0, wb = worst(main(h_full))
+            guard.update(pre_before=b0, pre_after=worst(main(h_cut))[0], pre_band=wb,
+                         pre_floor=worst(floor_ac if use_ac else floor_self)[0],
+                         pre_kind="acoustic" if use_ac else "self")
+            if use_self and use_ac:
+                guard.update(pre_self_before=worst(own(h_full))[0], pre_self_after=worst(own(h_cut))[0])
         else:
             h = build(1.0)
         pm = getattr(a, "pre_ms", None)

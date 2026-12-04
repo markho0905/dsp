@@ -51,6 +51,16 @@
   取左右較小者，左右對齊延遲仍留在濾波器內）。引擎把輸入寫進 2 秒環形緩衝，Bypass 路徑讀延遲 latency 後的訊號，
   所以按 B 切換不會跳時間、交叉淡化不會疊出回音。Bypass 期間參考設定檔的卷積器持續運算，切回來即無縫；
   閒置過的卷積器重新啟用時先清空歷史。測試：`python roomcorr/tests/test_engine_bypass.py`。
+- 預振鈴保護（2026-12-03，參考 Acourate 報告）：進階設定新增兩個選項，預設關閉，關閉時濾波器與舊版相同。
+  · 分頻段縮小（guard_pre_bands）：先像舊版用一個共同比例縮到過關，再讓每個 octave 頻段各自把相位修正加回去
+    （roomcorr_guard.limit_preringing_bands），結果保證不少於單一比例。報告列出每個頻段保留的百分比。
+  · 濾波器本身的預振鈴（guard_pre_self，上限預設 −20 dB）：除了「濾波器×房間」在量測點的可聽預振鈴，也要求
+    濾波器自己的可聽預振鈴（masked_preringing）在上限內；耳朵不在量測點時，房間抵消不一定成立（Naganov 的案例）。
+  · 兩種模式共同修正：每個頻段的上限不會比「純最小相位濾波器在該頻段的水準 + 1 dB」更嚴，相位修正改不了的
+    底噪（例如合成房間 31.5 Hz 約 −34 dB）不再讓整條相位修正被砍光。guard 結果多了 pre_floor。
+- ICCC（roomcorr_tf.iccc）：左右喇叭在聆聽位置的反應，各自從直達聲前 1 ms 起算，0–10／0–20／0–80 ms 與 80 ms 後
+  的正規化互相關（±1 ms 內取最大、只算同極性），FIR 工具評估表多四列。Acourate 的目標是 0–10 ms 超過 80%。
+- 測試：`python roomcorr/tests/test_preringing_iccc.py`（約 10 秒）。
 - 保留低頻能量（設定 keep_bass，roomcorr.design_filter）：300 Hz 以下以 1/f 加權讓修正量平均為 0（含 1.7 倍八度的過渡），
   目標曲線在低頻同步平移，回報用的 tgt 也跟著移；info['bass_off'] 記錄平移量。離線測試：左低頻平均 8.0→7.0 dB（關閉時 2.2）。
 - 一鍵最佳化（roomcorr_firopt.optimise）：每聲道貪婪加 PEQ（f_iir 以下自然相位，以上線性相位），每個再用 L-BFGS-B 微調，最後聯合微調；
