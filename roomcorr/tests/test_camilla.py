@@ -137,3 +137,20 @@ def test_launcher_script_is_never_used(tmp_path, monkeypatch):
     monkeypatch.setattr(C.shutil, "which", lambda _n: None)
     assert C.is_program(str(real))
     assert C.find_binary(str(script)) == str(real)
+
+
+def test_leftover_camilladsp_is_stopped(tmp_path):
+    """A camilladsp left running on RoomCorr's config (its RoomCorr was killed) is found and ended by start()."""
+    import subprocess as sp
+    import time
+    cfg = str(tmp_path / "roomcorr.yml")
+    p = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)", "camilladsp", cfg])
+    try:
+        time.sleep(0.3)
+        assert p.pid in C.stale_processes(cfg)
+        assert C.stale_processes(str(tmp_path / "other.yml")) == []
+        assert p.pid in C.kill_stale(cfg)
+        assert p.wait(timeout=5) is not None and C.stale_processes(cfg) == []
+    finally:
+        if p.poll() is None:
+            p.kill()

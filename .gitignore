@@ -2,3 +2,4 @@ build/
 /build/
 __pycache__/
 .venv/
+roomcorr/.desktop_launch.sh

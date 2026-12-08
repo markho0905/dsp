@@ -1750,6 +1750,25 @@ def _install_crash_log():
     return log
 
 
+def _quit_on_signals(app):
+    """Added: `kill` / pkill (used by the update launchers) and closing the terminal quit RoomCorr normally, so a
+    running CamillaDSP is stopped too instead of being left playing on its own."""
+    import signal as _sig
+
+    def quit_(*_):
+        app.quit()
+    for s in ("SIGTERM", "SIGHUP", "SIGINT"):
+        if hasattr(_sig, s):
+            try:
+                _sig.signal(getattr(_sig, s), quit_)
+            except (ValueError, OSError):
+                pass
+    t = QTimer(app)                                        # lets Python run the handler while Qt's loop runs
+    t.timeout.connect(lambda: None)
+    t.start(300)
+    app._sig_timer = t
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("roomcorr")
@@ -1757,6 +1776,7 @@ def main():
     app.setStyleSheet(STYLE)
     app.setQuitOnLastWindowClosed(False)
     app.aboutToQuit.connect(lambda: w.engine.stop())
+    _quit_on_signals(app)
     w = MainWindow()
     w.resize(1240, 880)
     w.show()
