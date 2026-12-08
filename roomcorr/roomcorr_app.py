@@ -395,6 +395,12 @@ class AdvancedDialog(QDialog):
         f.addRow("　配對頻率上限", self.apf)
         f.addRow("", self.aprev)
         f.addRow("　前回音上限（建議 −30）", self.appre)
+        self.apsame = QCheckBox("　左右用同樣的視窗長度（都 500 ms，建議）")
+        self.apsame.setChecked(bool(s.get("ap_same_win", True)))
+        self.apsame.setToolTip("比較左右相位時兩邊應該用同樣的視窗；房間低頻餘音比 500 ms 長時，\n"
+                               "左右視窗不同本身就會造成假的低頻相位差。\n"
+                               "取消勾選＝筆記的設定（左 500 ms、右 1000 ms）。")
+        f.addRow("", self.apsame)
         self.xo = QCheckBox("分頻相位線性化")
         self.xo.setChecked(bool(s.get("xo_phase", False)))
         self.xo.setToolTip("自動找出喇叭分頻器造成的相位轉動（1 或 2 階全通模型），用時間反轉全通抵消。")
@@ -448,6 +454,7 @@ class AdvancedDialog(QDialog):
                                   fix_resample=self.fixrs.isChecked(),
                                   ap_match=self.apm.isChecked(), ap_q=self.apq.value(), ap_fmax=self.apf.value(),
                                   ap_rev=self.aprev.isChecked(), ap_pre_db=self.appre.value(),
+                                  ap_same_win=self.apsame.isChecked(),
                                   xo_phase=self.xo.isChecked(), xo_hz=self.xohz.value(),
                                   vba=self.vba.isChecked(), vba_fc=self.vbafc.value()))
         m = self.win.mcfg
