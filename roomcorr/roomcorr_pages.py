@@ -278,6 +278,7 @@ class MeasurePage(QWidget):
 class AnalysisPage(QWidget):
     """Measurement analysis only: frequency response, spectrogram, waterfall (before / after correction) and the
     analysis report.  Filter settings live on 「濾波器」, the target on 「目標曲線」."""
+    EP_TRUST = 0.6           # positions agree on the phase when |mean unit phasor| of L times R is at least this
 
     def __init__(self, win):
         super().__init__()
@@ -305,6 +306,11 @@ class AnalysisPage(QWidget):
         self.seg_span.changed.connect(self.on_span)
         hr.addWidget(self.seg_view)
         hr.addStretch(1)
+        self.ep_win = "notes"                         # added: excess-phase window (notes: L 500 / R 1000 ms)
+        self.seg_epwin = Segmented([("左 500／右 1000 ms", "notes"), ("左右都 500 ms", "same")], "notes", small=True)
+        self.seg_epwin.changed.connect(self.on_epwin)
+        self.seg_epwin.setVisible(False)
+        hr.addWidget(self.seg_epwin)
         hr.addWidget(self.seg_state)
         hr.addWidget(self.seg_span)
         c.v.addLayout(hr)
@@ -356,6 +362,11 @@ class AnalysisPage(QWidget):
         self.view = v
         self.charts.setCurrentIndex({"fr": 0, "spec": 1, "wf": 2, "ep": 3}[v])
         self.seg_span.setVisible(v not in ("fr", "ep"))
+        self.seg_epwin.setVisible(v == "ep")
+        self.refresh_chart()
+
+    def on_epwin(self, v):
+        self.ep_win = v
         self.refresh_chart()
 
     def on_state(self, v):
@@ -391,17 +402,19 @@ class AnalysisPage(QWidget):
         self.report.setText("\n".join("• " + ln for ln in lines) if lines else "完成量測與分析後，這裡會列出左右平衡、到達時間差、低頻峰谷、位置間差異與殘響時間。")
         self.seg_view.setVisible(True)
         self.seg_span.setVisible(self.view not in ("fr", "ep"))
+        self.seg_epwin.setVisible(self.view == "ep")
         self.refresh_chart()
 
     # ---- excess phase (L / R, long rectangular window, first peak at t = 0)
     def show_excess(self, an, ds):
         import roomcorr_phase as PH
-        key = ("ep", self.state, id(ds) if self.state == "after" else id(an))
+        key = ("ep", self.state, self.ep_win, id(ds) if self.state == "after" else id(an))
         if key not in self.cache:
             self.msg.setText("計算 excess phase 中…")
             self.msg.repaint()
             try:
-                self.cache[key] = PH.excess_phase_curves(an, hs=dict(ds.h) if self.state == "after" else None)
+                self.cache[key] = PH.excess_phase_curves(an, hs=dict(ds.h) if self.state == "after" else None,
+                                                         win_ms=(500.0, 500.0) if self.ep_win == "same" else None)
             except Exception as e:  # noqa: BLE001
                 self.epc.set_series([])
                 self.msg.setText(f"無法計算 excess phase：{e}")
@@ -414,21 +427,34 @@ class AnalysisPage(QWidget):
             w[1:][np.abs(np.diff(w)) > 180.0] = np.nan          # no vertical lines at the ±180° wrap
             return w
         lim = np.full(len(f), 30.0)
+        dev = np.asarray(c["dev"], float)
+        cons = c.get("cons", np.ones(len(f)))
+        ok = cons >= self.EP_TRUST                   # every measured position agrees on the phase
+        # the part where the positions disagree is drawn faint and not listed
+        dev_ok, dev_bad = np.where(ok, dev, np.nan), np.where(ok, np.nan, dev)
         self.epc.set_xrange(20, 20000)
         self.epc.set_series([("左", ORANGE, f, wrapped(c["L"]), 1.3, False),
                              ("右", COBALT, f, wrapped(c["R"]), 1.3, False),
                              ("左右平均", "#6B778F", f, wrapped(c["avg"]), 1.1, True),
-                             ("偏差（右−左）", "#E8382A", f, c["dev"], 2.8, False),
+                             ("偏差（右−左）", "#E8382A", f, dev_ok, 2.8, False),
+                             ("偏差：各位置不一致（淡）", "#F2B8B2", f, dev_bad, 1.6, False),
                              ("±30°", "#B0B8C8", f, lim, 1.0, True), ("", "#B0B8C8", f, -lim, 1.0, True)])
-        flags = PH.deviation_regions(f, c["dev"], 30.0, fmin=20.0, fmax=2000.0)
+        band = (f >= 20) & (f <= 2000)
+        flags = PH.deviation_regions(f, np.where(ok, dev, 0.0), 30.0, fmin=20.0, fmax=2000.0)
+        n_bad = len(PH.deviation_regions(f, np.where(ok, 0.0, dev), 30.0, fmin=20.0, fmax=2000.0))
+        share = 100.0 * float(np.mean(~ok[band])) if band.any() else 0.0
         what = "校正後" if self.state == "after" else "校正前"
+        win = "左右都 500 ms" if self.ep_win == "same" else "左 500／右 1000 ms"
+        tail = (f"淡色部分（20 Hz–2 kHz 的 {share:.0f}%）三個位置的相位不一致，主要是房間造成，"
+                "不建議用全通修正" + (f"，其中 {n_bad} 段偏差超過 30°" if n_bad else "") + "。") if share >= 1 else ""
         if flags:
             txt = "、".join(f"{lo:.0f}–{hi:.0f} Hz（{d:+.0f}°）" if hi > lo * 1.05 else f"{lo:.0f} Hz（{d:+.0f}°）"
                            for lo, hi, d in flags[:8])
-            self.msg.setText(f"{what}左右 excess phase 偏差超過 30°（20 Hz–2 kHz）：{txt}"
-                             + ("…" if len(flags) > 8 else "") + "。可在「進階設定 → 相位工具」開啟左右全通配對。")
+            self.msg.setText(f"{what}（{win}）各位置一致、左右偏差超過 30° 的頻段：{txt}"
+                             + ("…" if len(flags) > 8 else "") + "。可在「進階設定 → 相位工具」開啟左右全通配對。" + tail)
         else:
-            self.msg.setText(f"{what}左右 excess phase 在 20 Hz–2 kHz 內偏差都在 30° 以內。")
+            self.msg.setText(f"{what}（{win}）各位置一致的頻段內，左右偏差都在 30° 以內。" + tail)
+        self.msg.setWordWrap(True)
 
     # ---- charts
     def refresh_chart(self):

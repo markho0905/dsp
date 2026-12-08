@@ -142,13 +142,16 @@ def channel_excess(irs, fs, win_ms, cal=None, nfft=1 << 17, h=None, consistency=
 def excess_phase_curves(an, hs=None, win_ms=None, thresh=30.0):
     """{ 'f': grid, 'L': deg, 'R': deg, 'avg': deg, 'dev': R - L (deg, wrapped), 'flag': [(f_lo, f_hi, worst)] }
     over every position of each speaker (circular mean).  hs = {'L': h, 'R': h} for the corrected response.
-    Window: L 500 ms, R 1000 ms by default (the notes' setting); win_ms=(l, r) overrides it."""
+    Window: L 500 ms, R 1000 ms by default (the notes' setting); win_ms=(l, r) overrides it.
+    Also 'consL', 'consR', 'cons': how well the measured positions agree on the phase (0..1)."""
     wl, wr = win_ms or (500.0, 1000.0)
     cal = (lambda f, n: cal_response(an, f, n, getattr(an, "cal_minphase", False))) if an.cal is not None else None
     out = {"f": GRID}
     for ch, w in (("L", wl), ("R", wr)):
         irs = [an.meas[ch][q] for q in sorted(an.meas[ch])]
-        out[ch] = channel_excess(irs, an.fs, w, cal, h=None if hs is None else hs[ch])
+        out[ch], out["cons" + ch] = channel_excess(irs, an.fs, w, cal, h=None if hs is None else hs[ch],
+                                                   consistency=True)
+    out["cons"] = out["consL"] * out["consR"]       # 1 = every position agrees on both speakers' phase
     _finish(out, thresh)
     return out
 
@@ -441,7 +444,8 @@ def phase_stage(an, p, hs, hx, nfft):
     if getattr(p, "ap_match", False):
         ep, cons = {}, {}
         for c in "LR":
-            ep[c], cons[c] = channel_excess(irs(c), fs, 500.0 if c == "L" else 1000.0, cal, h=hs[c], consistency=True)
+            w = 500.0 if (c == "L" or getattr(p, "ap_same_win", False)) else 1000.0   # option: both 500 ms
+            ep[c], cons[c] = channel_excess(irs(c), fs, w, cal, h=hs[c], consistency=True)
         ring = min(25.0, 0.8 * min(peak_ms.values()))
         allow_rev = bool(getattr(p, "ap_rev", True)) and ring >= 3.0
         r = match_lr(GRID, ep["L"], ep["R"], fs, f_lo=max(40.0, p.fmin), f_hi=float(getattr(p, "ap_fmax", 2000.0)),

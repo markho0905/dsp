@@ -42,7 +42,8 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      headroom_mode="原本", fix_resample=False,
                      # ---- all-pass phase notes (all default to "off")
                      xo_phase=False, xo_hz=0.0, vba=False, vba_fc=120.0,
-                     ap_match=False, ap_q=10.0, ap_rev=True, ap_pre_db=-30.0, ap_fmax=2000.0)
+                     ap_match=False, ap_q=10.0, ap_rev=True, ap_pre_db=-30.0, ap_fmax=2000.0,
+                     ap_same_win=False)
 
 # 校正強度（DRC minimal/soft/normal/strong 的概念：時間視窗長度決定校正看到多少房間殘響）
 #   mag = 幅度用的頻率相依視窗 (cycles, tmax s)；ep = 相位用的較短視窗 (cycles, tmax s)；post = 濾波器後振鈴截斷 (cycles)
@@ -116,7 +117,7 @@ def _extra_params(s):
                 vba=bool(s.get("vba", False)), vba_fc=float(s.get("vba_fc", 120.0)),
                 ap_match=bool(s.get("ap_match", False)), ap_q=float(s.get("ap_q", 10.0)),
                 ap_rev=bool(s.get("ap_rev", True)), ap_pre_db=float(s.get("ap_pre_db", -30.0)),
-                ap_fmax=float(s.get("ap_fmax", 2000.0)))
+                ap_fmax=float(s.get("ap_fmax", 2000.0)), ap_same_win=bool(s.get("ap_same_win", False)))
 
 
 def rt60(ir, fs):
