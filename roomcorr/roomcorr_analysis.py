@@ -43,7 +43,9 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      # ---- all-pass phase notes (all default to "off")
                      xo_phase=False, xo_hz=0.0, vba=False, vba_fc=120.0,
                      ap_match=False, ap_q=10.0, ap_rev=True, ap_pre_db=-30.0, ap_fmax=2000.0,
-                     ap_same_win=True)
+                     ap_same_win=True,
+                     # ---- Acourate-inspired magnitude design (all default to "off")
+                     env_smooth=False, env_width=1 / 6, target_under=False, target_under_pct=20.0)
 
 # 校正強度（DRC minimal/soft/normal/strong 的概念：時間視窗長度決定校正看到多少房間殘響）
 #   mag = 幅度用的頻率相依視窗 (cycles, tmax s)；ep = 相位用的較短視窗 (cycles, tmax s)；post = 濾波器後振鈴截斷 (cycles)
@@ -117,7 +119,10 @@ def _extra_params(s):
                 vba=bool(s.get("vba", False)), vba_fc=float(s.get("vba_fc", 120.0)),
                 ap_match=bool(s.get("ap_match", False)), ap_q=float(s.get("ap_q", 10.0)),
                 ap_rev=bool(s.get("ap_rev", True)), ap_pre_db=float(s.get("ap_pre_db", -30.0)),
-                ap_fmax=float(s.get("ap_fmax", 2000.0)), ap_same_win=bool(s.get("ap_same_win", True)))
+                ap_fmax=float(s.get("ap_fmax", 2000.0)), ap_same_win=bool(s.get("ap_same_win", True)),
+                env_smooth=bool(s.get("env_smooth", False)), env_width=float(s.get("env_width", 1 / 6)),
+                target_under=bool(s.get("target_under", False)),
+                target_under_pct=float(s.get("target_under_pct", 20.0)))
 
 
 def rt60(ir, fs):
@@ -486,6 +491,16 @@ class Analysis:
         mw, ew = getattr(p, "mag_window", None), getattr(p, "ep_window", None)
         data = self.data_for(*mw) if mw else self.data
         common = float(np.mean([data[c]["ref"] for c in "LR"])) if mw else self.common
+        under = None
+        if getattr(p, "target_under", False):        # added (Acourate-style): target just under the measured curves
+            shift = R.target_under_shift(f, [R.measured_db(f, data[c], p) for c in "LR"], common + R.target_db(f, p),
+                                         float(p.fmin), float(p.fmax),
+                                         float(getattr(p, "target_under_pct", 20.0)) / 100.0)
+            common = common - shift
+            under = shift
+            # cut only (Acourate: everything under the target is left alone); a downward shift is just a level
+            # offset, so design_filter widens max_cut by it
+            p = SimpleNamespace(**dict(vars(p), under_shift=shift, max_boost=0.0))
         for ch in "LR":
             d = data[ch]
             if ew:                                   # DRC-style: excess phase from a shorter window than the magnitude
@@ -582,7 +597,7 @@ class Analysis:
                                scale=scale, shift=shift, per=per, comb=comb, tgt_rel=tgt_rel, params=p, Ft=Ft, Fx=Fx,
                                mimo_used=mimo_used, mimo_stats=mimo_stats, info=info, modal_used=modal_used,
                                decay=self._decay_stats(hs, hx) if modal_used else None, risk=risk,
-                               phase_info=phase_info)
+                               phase_info=phase_info, under=under)
 
     def _decay_stats(self, hs, hx):
         """Predicted low-frequency ringing at the centre position, before and after the filters:
@@ -627,6 +642,25 @@ class Analysis:
         sup = {k: 20 * np.log10(np.abs(v[sel]).max() / (np.abs(Ft[k[0]][sel]).max() + TINY) + TINY) for k, v in Fx.items()}
         out["support_db"] = sup
         return out
+
+    def phase_capacity(self, p):
+        """Report line: below which frequency the mixed-phase excess-phase correction needs more pre-response than the
+        filter delay holds (so it gets cut off).  The time-reversed correction of an excess phase seen through an
+        N-cycle window reaches up to N / f (at most the window's time limit) before the main peak."""
+        if getattr(p, "phase_mode", "mixed") != "mixed" or not p.phase_fmax or p.phase_fmax <= 0:
+            return None
+        ew = getattr(p, "ep_window", None)
+        cyc, tmax = (ew if ew else (self.base.cycles, self.base.tmax))
+        delay = p.delay_ms * 1e-3
+        if tmax <= delay or delay <= 0:
+            return None
+        f_full = cyc / delay
+        if f_full <= p.fmin:
+            return None
+        where = (f"整個相位修正範圍（{p.fmin:.0f}–{p.phase_fmax:.0f} Hz）" if f_full >= p.phase_fmax
+                 else f"約 {f_full:.0f} Hz 以下")
+        return (f"相位修正容量：相位視窗 {cyc:g} 週期、濾波器延遲 {p.delay_ms:.0f} ms → {where}的相位修正需要比延遲更長的"
+                "預響應，超出的部分會被截掉（這也是預振鈴與相位修正不完整的來源）；可打開「相位修正改用較短視窗」或加長延遲")
 
     def design_text(self, ds):
         p = ds.params
@@ -701,6 +735,18 @@ class Analysis:
                            "若以縮短餘音為主，可只開模態等化，或把 MIMO 改成「餘音控制」。")
         elif getattr(p, "modal", False):
             out.append("模態等化：沒有找到明顯比正常餘音長的房間模態，未加入。")
+        if getattr(p, "env_smooth", False):
+            out.append(f"包絡平滑：量測曲線改用追峰、跨谷的包絡（寬度 {getattr(p, 'env_width', 1 / 3):.2f} 倍頻程），"
+                       "只削峰、不去補隨位置變化的凹陷")
+        if getattr(ds, "under", None) is not None:
+            f = self.f
+            lg = np.geomspace(max(p.fmin, 10.0), min(p.fmax, f[-1]), 400)
+            share = [float(np.mean(np.interp(lg, f, ds.info[c]["corr"]) < -0.5)) * 100 for c in "LR"]
+            out.append(f"目標放在量測下方（只削不補）：目標{'下移' if ds.under >= 0 else '上移'} {abs(ds.under):.1f} dB；"
+                       f"在目標以下、不修正的頻段 左 {100 - share[0]:.0f}%、右 {100 - share[1]:.0f}%")
+        cap = self.phase_capacity(p)
+        if cap:
+            out.append(cap)
         out.append(f"濾波器整體增益 {20 * np.log10(ds.scale):.1f} dB；延遲約 {lat:.0f} ms"
                    + ("；已啟用 MIMO 聯合校正" if getattr(ds, "mimo_used", False) else "")
                    + (f"；時間對齊：延遲{'左' if ds.shift['L'] else '右'}聲道 "

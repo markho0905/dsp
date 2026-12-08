@@ -189,3 +189,20 @@
 - `optimise_auto`：候選 200/250/315/400/500/630/800 Hz；第一階段不含左右相位對齊全部評估，第二階段前三名含對齊完整評估；回傳 (chain, notes, ranking)，notes 列前三名與各項分數。合成房間約 27 秒。
 - FIR 工具「一鍵最佳化」卡片：兩個新開關（預設關）、漸變寬度、五個權重；結果文字改成可捲動。區塊相位選單多「混合」。
 - 測試 `tests/test_firopt_auto.py`（7 個）。
+
+## Acourate 式幅度設計（2026-12-08，依使用者上傳的 Acourate 研究；全部預設關閉，關閉時濾波器與報告和 main 相同，已驗證 9 組設計）
+- 對照結果：Acourate 的多數做法 main 已有（依頻段預振鈴保護＝PRC/acouStep 的角色、濾波器本身預振鈴檢查、ICCC、VBA、
+  左右全通配對≈ICPA（Q 規則由預回音檢查涵蓋）、相位專用短視窗＝EP window、頻率相依截斷、模態等化≈IIR 前置濾波器）。
+  缺的是 Acourate 的幅度核心，這次加入：
+- **追峰包絡** `env_smooth`／`env_width`（預設 1/6 oct）：roomcorr.peak_envelope_db（對數頻率格上 moving max → moving mean，
+  不低於原曲線），由 roomcorr.measured_db 統一取得設計用的量測曲線（原本 smooth_oct 邏輯原封搬過去）。
+- **目標放在量測下方（只削不補）** `target_under`／`target_under_pct`（預設 20%）：roomcorr.target_under_shift 在對數頻率格上
+  取 (目標−量測) 的 (1−比例) 分位數＝位移量，L/R 取最大值共用；Analysis.design 用 SimpleNamespace 複製參數並設 max_boost=0、
+  under_shift（design_filter 把 max_cut 加上正的位移，因為它只是音量偏移）。ds.under 記錄位移。
+  第一版用「只允許 3% 頻段提升」→ 會把目標壓到喇叭自然衰減區之下、中頻被削 15 dB，相對等於補凹陷 16 dB（錯）；已改成 Acourate 原意。
+- **相位修正容量**（報告文字，不改濾波器）：Analysis.phase_capacity：混合相位時，相位視窗 N 週期 × 濾波器延遲 →
+  N/延遲 以下的相位修正需要比延遲更長的預響應而被截掉（預設 15 週期、30 ms → 整個 25–400 Hz）。
+- 驗證（tests/test_acourate_style.py 與手動）：使用者 11/29 Bypass（單一位置）目標下方 20%：相對中頻最大提升 3.9/6.5→2.0/2.4 dB、
+  低頻誤差 2.0/2.1→1.9/2.3 dB、輸出增益 −7.7→−2.0 dB。合成房間（位置 1–3 設計、4–5 驗證）：未量位置誤差 9.1/9.0→9.0/8.9 dB、
+  輸出增益 −9.6→−3.6 dB。追峰包絡在兩組數據都沒有明顯好處（單點誤差變大是設計使然：凹陷不補），保留為選項。
+
