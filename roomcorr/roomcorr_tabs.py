@@ -8,7 +8,8 @@ import traceback
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
-                               QListWidget, QMessageBox, QSpinBox, QTextEdit, QVBoxLayout, QWidget)
+                               QFrame, QListWidget, QMessageBox, QScrollArea, QSpinBox, QTextEdit, QVBoxLayout,
+                               QWidget)
 from scipy import signal
 from scipy.io import wavfile
 
@@ -61,6 +62,8 @@ def dspin(lo, hi, v, step=1.0, suf="", dec=2):
 
 def describe(b):
     ph = {"linear": "線性", "natural": "自然"}.get(b.get("phase"), "")
+    if b.get("phase") == "mixed":                       # added: crossfade mixed phase
+        ph = f"混合 {b.get('fb', 400):g} Hz 交叉漸變／"
     ch = {"L": "[左] ", "R": "[右] "}.get(b.get("ch", "LR"), "")
     auto = "⚡ " if b.get("auto") else ""
     t = b["type"]
@@ -164,6 +167,7 @@ class FirToolTab(QWidget):
         self.cb_phase = QComboBox()
         self.cb_phase.addItem("自然相位（最小相位，像類比／IIR）", "natural")
         self.cb_phase.addItem("線性相位（只改幅度，不改相位）", "linear")
+        self.cb_phase.addItem("混合（分界以下自然、以上線性，交叉漸變）", "mixed")
         self.chk_inv = QCheckBox("反相")
         self.w = {"family": ("類型", self.cb_family), "order": ("階數", self.sp_order), "fc": ("頻率", self.sp_fc),
                   "q": ("Q", self.sp_q), "gain": ("增益", self.sp_gain), "shape": ("形狀", self.cb_shape),
@@ -234,13 +238,53 @@ class FirToolTab(QWidget):
             row.addWidget(lb, 1)
             c.v.addLayout(row)
             self.o_flags[key] = t
+        # added: automatic boundary search, overall score weights, crossfade mixed phase (all off by default)
+        self.o_new = {}
+        for key, text in (("auto_boundary", "自動尋找最佳分界：比較 200–800 Hz 七個分界的完整濾波器（約 30–60 秒）"),
+                          ("xfade", "頻帶交叉漸變混合相位：分界附近平滑交接，取代依中心頻率硬切自然／線性")):
+            row = QHBoxLayout()
+            t = Toggle(False)
+            lb = QLabel(text)
+            lb.setWordWrap(True)
+            lb.setStyleSheet("font-size:12px;")
+            row.addWidget(t)
+            row.addWidget(lb, 1)
+            c.v.addLayout(row)
+            self.o_new[key] = t
+        g2 = QGridLayout()
+        g2.setHorizontalSpacing(12)
+        g2.setVerticalSpacing(6)
+        self.o_xw = dspin(0.25, 3.0, 1.0, 0.25, " oct", 2)
+        g2.addWidget(QLabel("交叉漸變寬度"), 0, 0)
+        g2.addWidget(self.o_xw, 0, 1)
+        self.o_w = {}
+        for i, (key, text) in enumerate((("freq", "頻響權重"), ("decay", "衰減權重"), ("impulse", "脈衝權重"),
+                                         ("gd", "群延遲權重"), ("coherence", "左右合成權重"))):
+            sp = dspin(0, 100, FO.DEFAULT_WEIGHTS[key], 5, " %", 0)
+            self.o_w[key] = sp
+            j = i + 1
+            g2.addWidget(QLabel(text), j // 2, (j % 2) * 2)
+            g2.addWidget(sp, j // 2, (j % 2) * 2 + 1)
+        self.o_wbox = QWidget()
+        self.o_wbox.setLayout(g2)
+        g2.setContentsMargins(0, 0, 0, 0)
+        c.v.addWidget(self.o_wbox)
         self.b_opt = GradientButton("⚡ 一鍵最佳化")
         self.b_opt.clicked.connect(self.optimise)
         c.v.addWidget(self.b_opt)
         self.lb_opt = QLabel("")
         self.lb_opt.setWordWrap(True)
         self.lb_opt.setStyleSheet(f"color:{MUTED};font-size:12px;")
-        c.v.addWidget(self.lb_opt)
+        self.lb_opt.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.lb_opt.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        sa = QScrollArea()                               # long result notes scroll instead of squeezing the card
+        sa.setWidget(self.lb_opt)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sa.setMinimumHeight(70)
+        sa.setMaximumHeight(150)
+        c.v.addWidget(sa)
         right.addWidget(c, 0)
 
         c = Card("評估（目前 → 加上這條鏈）", "每個指標都用量測資料預測；時間類指標用聽音位置的脈衝響應")
@@ -301,6 +345,10 @@ class FirToolTab(QWidget):
         elif t == "peq":
             b = dict(type="peq", shape=self.cb_shape.currentData(), fc=self.sp_fc.value(), q=self.sp_q.value(),
                      gain=self.sp_gain.value(), phase=ph)
+        if ph == "mixed" and t in ("lowpass", "highpass", "peq"):
+            old = self.chain[self._editing] if self._editing is not None and self._editing < len(self.chain) else {}
+            b["fb"] = float(old.get("fb", self.o_fiir.value()))
+            b["xw"] = float(old.get("xw", self.o_xw.value()))
         elif t == "allpass":
             b = dict(type="allpass", fc=self.sp_fc.value(), q=self.sp_q.value())
         elif t == "delay":
@@ -468,7 +516,7 @@ class FirToolTab(QWidget):
         self.plot.set_xrange(20, 20000)
         self.plot.set_series(series)
         taps, fs = self.taps(), self.fs()
-        lin = any(b.get("phase") == "linear" for b in self.chain)
+        lin = any(b.get("phase") in ("linear", "mixed") for b in self.chain)
         lat = taps // 2 / fs * 1000 if lin else 0.0
         n_auto = sum(1 for b in self.chain if b.get("auto"))
         self.lb_info.setText(f"{len(self.chain)} 個區塊（{n_auto} 個自動）；{fs} Hz；"
@@ -495,11 +543,18 @@ class FirToolTab(QWidget):
         o = FO.Options(max_boost=self.o_boost.value(), max_cut=self.o_cut.value(), n_peq=self.o_n.value(),
                        f_iir=self.o_fiir.value(), fmin=self.o_fmin.value() or None, fmax=self.o_fmax.value() or None,
                        **{k: t.isChecked() for k, t in self.o_flags.items()})
+        o.auto_boundary = self.o_new["auto_boundary"].isChecked()
+        o.xfade, o.xfade_oct = self.o_new["xfade"].isChecked(), self.o_xw.value()
+        o.weights = {k: sp.value() for k, sp in self.o_w.items()}
         base = [b for b in self.chain if not b.get("auto")]
         m = self.model
         self.b_opt.setEnabled(False)
         self.lb_opt.setText("最佳化中…")
-        self.worker = Worker(lambda prog: FO.optimise(m, base, o, prog))
+        if o.auto_boundary:
+            taps = self.taps()                          # read the widget here, not in the worker thread
+            self.worker = Worker(lambda prog: FO.optimise_auto(m, base, o, prog, taps))
+        else:
+            self.worker = Worker(lambda prog: FO.optimise(m, base, o, prog))
         self.worker.progress.connect(self.lb_opt.setText)
         self.worker.done.connect(self._opt_done)
         self.worker.failed.connect(lambda msg: (setattr(self, "worker", None), self.b_opt.setEnabled(True), self.lb_opt.setText("失敗：" + msg)))
@@ -508,7 +563,9 @@ class FirToolTab(QWidget):
     def _opt_done(self, res):
         self.worker = None
         self.b_opt.setEnabled(True)
-        chain, notes = res
+        chain, notes = res[0], res[1]
+        if len(res) > 2 and res[2]:                     # automatic boundary: show the chosen one
+            self.o_fiir.setValue(res[2][0]["boundary"])
         self.chain = chain
         self.lb_opt.setText("\n".join(notes) + "\n已加入 ⚡ 區塊並即時套用；可逐一選取微調，或「移除 ⚡ 自動區塊」還原。")
         self.refresh()
