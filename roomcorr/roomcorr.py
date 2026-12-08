@@ -376,14 +376,61 @@ def excess_phase(f, d, fs, nfft, a):
     return phw * coh ** 2 * ph
 
 
-def design_filter(f, d, fs, nfft, a, common_ref):
-    """a.phase_mode: 'mixed' (default) | 'min' (minimum phase only) | 'linear' (zero-phase magnitude correction)."""
-    tgt = common_ref + target_db(f, a)
-    g = band_weight(f, a.fmin, a.fmax)
+def peak_envelope_db(f, M, width_oct=1 / 3, fmin=10.0, ppo=96):
+    """Peak-following envelope of a magnitude curve (dB on the linear rfft grid), Acourate-style behaviour: it rides
+    the peaks closely and passes over dips narrower than about width_oct, so a correction designed against it cuts
+    peaks but does not try to fill position-dependent nulls.  Moving maximum over width_oct on a log-frequency grid,
+    then a moving average of the same width (so the envelope is smooth), never below the curve itself."""
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    M = np.asarray(M, float)
+    hi = float(f[-1])
+    if hi <= fmin:
+        return M
+    lg = fmin * 2 ** (np.arange(int(np.log2(hi / fmin) * ppo) + 1) / ppo)
+    lf = np.log2(np.maximum(f, 1e-9))
+    m = np.interp(np.log2(lg), lf, M)
+    n = max(int(round(width_oct * ppo)) | 1, 3)
+    e = uniform_filter1d(maximum_filter1d(m, n, mode="nearest"), n, mode="nearest")
+    e = np.maximum(e, m)
+    out = np.interp(lf, np.log2(lg), e)
+    return np.where(f >= fmin, np.maximum(out, M), M)
+
+
+def measured_db(f, d, a):
+    """The measured magnitude (dB) a correction is designed against: the analysis' power average, optionally
+    re-smoothed (smooth_oct) and optionally replaced by its peak-following envelope (env_smooth)."""
     M = d["M"]
     so = getattr(a, "smooth_oct", None)
     if so:                                   # user-selected smoothing of the measured response
         M = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0), float(so)) + TINY)
+    if getattr(a, "env_smooth", False):      # added (Acourate-style): ride the peaks, bridge the dips
+        M = peak_envelope_db(f, M, float(getattr(a, "env_width", 1 / 3)))
+    return M
+
+
+def target_under_shift(f, Ms, tgt_rel, fmin, fmax, below_share=0.2, ppo=48):
+    """Acourate-style target placement: how far (dB) the target must move down so that it lies just under the
+    measured curves, crossing their dips.  below_share of the band [fmin, fmax] (on a log-frequency grid, so treble
+    bins do not dominate) may stay under the target - those dips and roll-offs are left alone; everything above it
+    is cut.  Negative = the target moves up to the curve.  The largest value over the curves in Ms is returned, so
+    one common shift keeps the channels' balance."""
+    hi = min(float(fmax), float(f[-1]))
+    if hi <= fmin:
+        return 0.0
+    lg = fmin * 2 ** (np.arange(int(np.log2(hi / fmin) * ppo) + 1) / ppo)
+    lf = np.log2(np.maximum(f, 1e-9))
+    need = -np.inf
+    for M in Ms:
+        err = np.interp(np.log2(lg), lf, tgt_rel - M)
+        need = max(need, float(np.quantile(err, 1.0 - below_share)))
+    return need
+
+
+def design_filter(f, d, fs, nfft, a, common_ref):
+    """a.phase_mode: 'mixed' (default) | 'min' (minimum phase only) | 'linear' (zero-phase magnitude correction)."""
+    tgt = common_ref + target_db(f, a)
+    g = band_weight(f, a.fmin, a.fmax)
+    M = measured_db(f, d, a)
     err = (tgt - M) * g
     dl = getattr(a, "dip_limit", 0)
     if dl and dl > 0:                       # DRC-style dip limiting: do not fill deep, narrow nulls
@@ -393,6 +440,9 @@ def design_filter(f, d, fs, nfft, a, common_ref):
     cut = a.max_cut
     if getattr(a, "decay_control", False):  # stronger cuts of low-frequency modal peaks (shorter ringing)
         cut = np.where(f < 200, a.max_cut + 6.0, a.max_cut)
+    us = float(getattr(a, "under_shift", 0.0) or 0.0)
+    if us > 0:                               # target-under: the shift is only a level offset, keep the cut capacity
+        cut = cut + us
     guard = {}
     # --- protection stages (roomcorr_guard): each one can only make the correction gentler
     w_conf = None

@@ -579,6 +579,23 @@ class AdvancedDialog(QDialog):
         row(c, self.vba, help_text="加一個延遲、反相、低通的副本，抵消後牆等強烈的低頻反射；延遲與強度依量測自動搜尋，沒有改善就不使用。")
         r = row(c, self.vbafc, "VBA 低通頻率", "副本只含這個頻率以下的低頻，建議 120 Hz。", sub=True)
         follow(self.vba, [r])
+        # ---- Acourate-inspired magnitude design (defaults keep the original behaviour)
+        c = card("Acourate 式幅度設計", "追峰包絡與「目標放在量測下方」：修正以削峰為主、幾乎不補；預設關閉。")
+        self.envs = QCheckBox("追峰包絡平滑")
+        self.envs.setChecked(bool(s.get("env_smooth", False)))
+        self.envw = dsp(0.05, 1.0, s.get("env_width", 1 / 6), " oct", 0.05)
+        self.envw.setDecimals(2)
+        row(c, self.envs, help_text="量測曲線改用貼著峰值走、跨過凹陷的包絡再設計修正：峰會被削，"
+                                    "比包絡寬度窄的凹陷（通常隨位置變化）不會被補。")
+        r = row(c, self.envw, "包絡寬度", "比這個寬度窄的凹陷會被跨過；建議 1/6 倍頻程（0.17）。", sub=True)
+        follow(self.envs, [r])
+        self.tund = QCheckBox("目標放在量測下方（只削不補）")
+        self.tund.setChecked(bool(s.get("target_under", False)))
+        self.tundp = dsp(0, 60, s.get("target_under_pct", 20.0), " %", 5)
+        row(c, self.tund, help_text="目標自動貼在量測曲線稍下方：目標以上的峰全部削掉，目標以下的凹陷完全不補"
+                                    "（Acourate 的作法）。不耗餘量、不推喇叭。左右用同一個位移量，保留左右平衡。")
+        r = row(c, self.tundp, "目標以下、不修正的頻段比例", "目標跨過的凹陷與喇叭自然衰減區的比例；建議 20%。", sub=True)
+        follow(self.tund, [r])
         m = win.mcfg
         c = card("量測與分析", "全部模式共用；預設關閉。")
         self.micmp = QCheckBox("麥克風校正檔用最小相位版本")
@@ -622,7 +639,9 @@ class AdvancedDialog(QDialog):
                                   ap_rev=self.aprev.isChecked(), ap_pre_db=self.appre.value(),
                                   ap_same_win=self.apsame.isChecked(),
                                   xo_phase=self.xo.isChecked(), xo_hz=self.xohz.value(),
-                                  vba=self.vba.isChecked(), vba_fc=self.vbafc.value()))
+                                  vba=self.vba.isChecked(), vba_fc=self.vbafc.value(),
+                                  env_smooth=self.envs.isChecked(), env_width=self.envw.value(),
+                                  target_under=self.tund.isChecked(), target_under_pct=self.tundp.value()))
         m = self.win.mcfg
         re_an = bool(m.get("mic_minphase", False)) != self.micmp.isChecked()
         m["mic_minphase"], m["sweep_robust"] = self.micmp.isChecked(), self.robust.isChecked()
