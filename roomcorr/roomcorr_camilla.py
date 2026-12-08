@@ -30,6 +30,7 @@ from roomcorr_paths import APP_DIR
 WORK_DIR = os.path.join(APP_DIR, "camilladsp")
 CONFIG = os.path.join(WORK_DIR, "roomcorr.yml")
 LOG = os.path.join(WORK_DIR, "camilladsp.log")
+PIDFILE = os.path.join(WORK_DIR, "camilladsp.pid")
 SEARCH = ("~/camilladsp/camilladsp", "~/camilladsp/bin/camilladsp", "~/Desktop/camilladsp/camilladsp",
           "~/Desktop/camilladsp", "~/Downloads/camilladsp", "~/.local/bin/camilladsp", "~/homebrew/bin/camilladsp",
           "/usr/local/bin/camilladsp", "/opt/homebrew/bin/camilladsp")
@@ -133,6 +134,44 @@ def build_config(prof, fs, block, n_out, in_dev, out_dev, wav_for, gain_db=0.0, 
     if filters:
         cfg["filters"] = filters
     return cfg
+
+
+def stale_processes(config=None):
+    """PIDs of camilladsp processes still running on RoomCorr's config file, e.g. left behind when a previous
+    RoomCorr was killed without stopping its engine.  Such a copy keeps playing to the DAC with old settings
+    (trims / slot changes seem to do nothing, or you hear an echo), so start() ends them first."""
+    config = config or CONFIG
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    pids = []
+    for line in out.splitlines():
+        pid, _, cmd = line.strip().partition(" ")
+        if pid.isdigit() and int(pid) != os.getpid() and "camilladsp" in cmd and cmd.rstrip().endswith(config):
+            pids.append(int(pid))
+    return pids
+
+
+def kill_stale(config=None, wait=3.0):
+    """End leftover camilladsp copies (see stale_processes).  Returns the PIDs that were asked to stop."""
+    import time
+    pids = stale_processes(config)
+    for p in pids:
+        try:
+            os.kill(p, _signal.SIGTERM)
+        except OSError:
+            pass
+    t0 = time.time()
+    while pids and time.time() - t0 < wait and any(p in stale_processes(config) for p in pids):
+        time.sleep(0.1)
+    for p in stale_processes(config):
+        if p in pids:
+            try:
+                os.kill(p, _signal.SIGKILL)
+            except OSError:
+                pass
+    return pids
 
 
 class CamillaEngine(Engine):
@@ -252,6 +291,7 @@ class CamillaEngine(Engine):
             raise RuntimeError("找不到 CamillaDSP 程式。請到 https://github.com/HEnquist/camilladsp/releases 下載 macOS 版，"
                                "解壓縮後在「輸出裝置」設定裡指定 camilladsp 的位置。")
         self.binary = b
+        self.stale_killed = kill_stale()                   # a leftover copy would keep playing with old settings
         self.version = binary_version(b)[:2]
         self.in_name = in_dev if isinstance(in_dev, str) else sd.query_devices(in_dev)["name"]
         self.out_name = out_dev if isinstance(out_dev, str) else sd.query_devices(out_dev)["name"]
@@ -268,6 +308,11 @@ class CamillaEngine(Engine):
             raise RuntimeError("CamillaDSP 不接受產生的設定檔：\n" + (chk.stdout + chk.stderr).strip()[-600:])
         log = open(LOG, "w")
         self.proc = subprocess.Popen([b, "-l", "warn", CONFIG], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            with open(PIDFILE, "w") as fh:
+                fh.write(str(self.proc.pid))
+        except OSError:
+            pass
         try:
             self.proc.wait(timeout=1.5)                    # exits at once on a device error
         except subprocess.TimeoutExpired:
@@ -288,6 +333,10 @@ class CamillaEngine(Engine):
                 except Exception:  # noqa: BLE001
                     pass
             self.proc = None
+            try:
+                os.remove(PIDFILE)
+            except OSError:
+                pass
 
     @property
     def running(self):
