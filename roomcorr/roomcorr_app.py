@@ -11,7 +11,8 @@ import numpy as np
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+                               QFormLayout, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+                               QMainWindow, QMenu, QMessageBox,
                                QProgressBar, QScrollArea, QFrame, QLineEdit,
                                QPushButton, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
@@ -28,8 +29,8 @@ from roomcorr_pages import (AnalysisPage, BassPage, ExportPage, FilterPage, Labe
                             kind_name, pos_name)
 from roomcorr_paths import APP_DIR, LOG_FILE, PROFILE_DIR, SESS_DIR
 from roomcorr_tabs import FirToolTab, Worker
-from roomcorr_theme import (BG, COBALT, MUTED, STYLE, CapsuleToggle, DeviceCard, GradientButton, NavButton, Segmented, nav_icon,
-                            paint_gradient_rect)
+from roomcorr_theme import (BG, COBALT, MUTED, STYLE, CapsuleToggle, Card, DeviceCard, GradientButton, NavButton,
+                            Segmented, nav_icon, paint_gradient_rect)
 
 RATES = [44100, 48000, 88200, 96000, 176400, 192000]
 BLOCKS = [256, 512, 1024, 2048, 4096]
@@ -364,13 +365,68 @@ class AdvancedDialog(QDialog):
         self.win = win
         s = win.cur
         outer = QVBoxLayout(self)                 # scrollable: the list of options no longer fits small screens
+        outer.setContentsMargins(16, 16, 16, 12)
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setFrameShape(QFrame.NoFrame)
         body = QWidget()
-        f = QFormLayout(body)
+        body.setObjectName("advbody")
+        # the main window's background, whatever the system colour scheme (macOS dark mode made this black)
+        body.setStyleSheet(f"QWidget#advbody {{ background: {BG}; }}")
+        sc.viewport().setStyleSheet(f"background: {BG};")
+        col = QVBoxLayout(body)
+        col.setContentsMargins(0, 0, 8, 0)
+        col.setSpacing(14)
         sc.setWidget(body)
         outer.addWidget(sc, 1)
+        CTRL_W = 230
+
+        def card(title, subtitle):
+            c = Card(title, subtitle)
+            c.v.itemAt(c.v.count() - 1).widget().setWordWrap(True)
+            col.addWidget(c)
+            return c
+
+        def row(c, widget, name="", help_text="", sub=False):
+            """name + control on one line, a short explanation below.  Checkboxes carry their own name."""
+            w = QWidget()
+            g = QGridLayout(w)
+            g.setContentsMargins(26 if sub else 0, 2, 0, 4)
+            g.setHorizontalSpacing(14)
+            g.setVerticalSpacing(2)
+            if name:
+                lb = QLabel(name)
+                lb.setWordWrap(True)
+                lb.setStyleSheet("font-weight:600;")
+                g.addWidget(lb, 0, 0)
+                widget.setFixedWidth(CTRL_W) if not isinstance(widget, QComboBox) else widget.setMinimumWidth(CTRL_W)
+                g.addWidget(widget, 0, 1, Qt.AlignRight)
+                g.setColumnStretch(0, 1)
+            else:
+                widget.setStyleSheet("font-weight:600;")
+                g.addWidget(widget, 0, 0, 1, 2)
+            if help_text:
+                h = QLabel(help_text)
+                h.setWordWrap(True)
+                h.setStyleSheet(f"color:{MUTED};font-size:12px;")
+                g.addWidget(h, 1, 0, 1, 2)
+            c.v.addWidget(w)
+            return w
+
+        def follow(master, rows):
+            """Sub-options look disabled while their switch is off (display only; values are kept and saved)."""
+            masters = master if isinstance(master, (list, tuple)) else [master]
+
+            def upd(*_):
+                on = any(m.isChecked() for m in masters)
+                for r in rows:
+                    r.setEnabled(on)
+                    eff = r.graphicsEffect() or QGraphicsOpacityEffect(r)
+                    eff.setOpacity(1.0 if on else 0.4)
+                    r.setGraphicsEffect(eff)
+            for m in masters:
+                m.toggled.connect(upd)
+            upd()
 
         def dsp(lo, hi, v, suf="", step=1.0):
             d = QDoubleSpinBox()
@@ -392,131 +448,149 @@ class AdvancedDialog(QDialog):
         self.mimo_mode.addItem("空間一致（只修每個位置的幅度，較保守）", "space")
         self.mimo_mode.addItem("餘音控制（也抵消低頻餘音，Dirac ART 式）", "decay")
         self.mimo_mode.setCurrentIndex(1 if s.get("mimo_mode", "space") == "decay" else 0)
-        f.addRow("混合相位的濾波器延遲", self.delay)
-        f.addRow("相位修正上限（0＝關；可到 20 kHz）", self.pfmax)
-        f.addRow("避免填深谷（0＝關）", self.dip)
-        f.addRow("預振鈴上限（需小於延遲）", self.pre)
-        f.addRow("預留餘量", self.head)
-        f.addRow("", self.align)
-        f.addRow("MIMO 支援喇叭頻率上限", self.mimo_fmax)
-        f.addRow("MIMO 支援強度", self.mimo_sup)
-        f.addRow("MIMO 模式", self.mimo_mode)
+        c = card("濾波器設計", "目前模式的基本參數；改了會重新設計濾波器。")
+        row(c, self.delay, "混合相位的濾波器延遲",
+            "混合相位模式下濾波器的延遲（播放會晚這麼多）。越長能修正的相位越多，但延遲越大。建議 20–40 ms。")
+        row(c, self.pfmax, "相位修正上限",
+            "只修正這個頻率以下的相位（0＝不修相位，最高可到 20 kHz）。高頻相位受位置影響大，建議 300–500 Hz。")
+        row(c, self.dip, "避免填深谷",
+            "量測上比目標低超過這麼多的深谷不補（通常是房間抵消，補了只會浪費功率）。0＝關閉。")
+        row(c, self.pre, "預振鈴上限",
+            "濾波器在主峰之前允許的長度，需小於上面的延遲。越短前振鈴越少，但低頻相位修正越少。")
+        row(c, self.head, "預留餘量", "整體先降低這麼多，避免提升的頻段削波。")
+        row(c, self.align, help_text="依量測的到達時間差延遲較近的喇叭，讓左右同時到達聆聽位置。")
+        c = card("MIMO 支援喇叭", "在「濾波器」頁打開 MIMO 後才有作用：讓另一邊喇叭幫忙修正低頻。")
+        row(c, self.mimo_fmax, "支援喇叭頻率上限", "只在這個頻率以下使用另一邊喇叭幫忙（駐波範圍），建議 120–200 Hz。")
+        row(c, self.mimo_sup, "支援強度", "另一邊喇叭幫忙的程度：100％＝完整，越低越保守、越接近不用 MIMO。")
+        row(c, self.mimo_mode, "模式",
+            "空間一致：讓各量測位置的幅度更一致。餘音控制：也抵消低頻餘音（類似 Dirac ART），效果強但較不保守。")
         self.modal_t60 = dsp(0, 1.0, s.get("modal_t60", 0.0), " s", 0.05)
         self.modal_t60.setDecimals(2)
         self.modal_fmax = dsp(60, 300, s.get("modal_fmax", 200.0), " Hz", 10)
-        f.addRow("模態等化目標餘音（0＝自動，跟中頻一樣）", self.modal_t60)
-        f.addRow("模態等化頻率上限", self.modal_fmax)
-        self.g_pre = QCheckBox("混合相位預振鈴上限：可聽的預振鈴超過時縮小相位修正（依頻段的遮蔽時間判斷）")
+        c = card("模態等化", "在「濾波器」頁打開模態等化後才有作用：縮短駐波的餘音。")
+        row(c, self.modal_t60, "目標餘音", "駐波的餘音要縮短到多長。0＝自動，跟中頻的殘響時間一樣。")
+        row(c, self.modal_fmax, "頻率上限", "只處理這個頻率以下的房間模態，建議 150–250 Hz。")
+        self.g_pre = QCheckBox("混合相位預振鈴上限")
         self.g_pre.setChecked(bool(s.get("guard_pre", False)))
         self.g_pre_db = dsp(-60, -10, s.get("guard_pre_db", -30.0), " dB", 1)
-        self.g_pre_bands = QCheckBox("　分頻段縮小（只削超過上限的頻段，其他頻段保留完整相位修正）")
+        self.g_pre_bands = QCheckBox("分頻段縮小")
         self.g_pre_bands.setChecked(bool(s.get("guard_pre_bands", False)))
-        self.g_pre_self = QCheckBox("也檢查濾波器本身的預振鈴（耳朵不在量測點時，房間抵消不一定成立）")
+        self.g_pre_self = QCheckBox("也檢查濾波器本身的預振鈴")
         self.g_pre_self.setChecked(bool(s.get("guard_pre_self", False)))
         self.g_pre_self_db = dsp(-60, -6, s.get("guard_pre_self_db", -20.0), " dB", 1)
-        self.g_bass = QCheckBox("低頻只削不補（在喇叭本身的低頻極限以下）")
+        self.g_bass = QCheckBox("低頻只削不補")
         self.g_bass.setChecked(bool(s.get("guard_bass", False)))
         self.g_bass_hz = dsp(0, 100, s.get("guard_bass_hz", 0.0), " Hz", 5)
-        self.g_slope_on = QCheckBox("限制提升的斜率（去掉很窄的提升）")
+        self.g_slope_on = QCheckBox("限制提升的斜率")
         self.g_slope_on.setChecked(bool(s.get("guard_slope_on", False)))
         self.g_slope = dsp(6, 96, s.get("guard_slope", 24.0), " dB/oct", 6)
-        self.g_soft = QCheckBox("軟限幅（接近最大提升／衰減時平順收斂）")
+        self.g_soft = QCheckBox("軟限幅")
         self.g_soft.setChecked(bool(s.get("guard_soft", False)))
         self.g_conf = QCheckBox("各位置不一致的頻段減少修正")
         self.g_conf.setChecked(bool(s.get("guard_confidence", False)))
-        f.addRow("── 保護機制（選用，預設關閉）──", QLabel(""))
-        f.addRow("", self.g_pre)
-        f.addRow("　預振鈴上限（建議 −30）", self.g_pre_db)
-        f.addRow("", self.g_pre_bands)
-        f.addRow("", self.g_pre_self)
-        f.addRow("　濾波器本身的預振鈴上限（建議 −20）", self.g_pre_self_db)
-        f.addRow("", self.g_bass)
-        f.addRow("　只削不補的頻率（0＝自動偵測）", self.g_bass_hz)
-        f.addRow("", self.g_slope_on)
-        f.addRow("　提升的斜率上限", self.g_slope)
-        f.addRow("", self.g_soft)
-        f.addRow("", self.g_conf)
+        c = card("保護機制", "選用，預設全部關閉；關閉時濾波器和原本完全相同。")
+        row(c, self.g_pre, help_text="可聽的預振鈴超過上限時，縮小相位修正（依各頻段的聽覺遮蔽時間判斷）。")
+        r1 = row(c, self.g_pre_db, "預振鈴上限", "建議 −30 dB；越低越嚴格。", sub=True)
+        r2 = row(c, self.g_pre_self, help_text="耳朵不在量測點時，房間的抵消不一定成立，所以也限制濾波器本身的預振鈴。")
+        r3 = row(c, self.g_pre_self_db, "濾波器本身的預振鈴上限", "建議 −20 dB。", sub=True)
+        r4 = row(c, self.g_pre_bands, help_text="只縮小超過上限的頻段，其他頻段保留完整的相位修正。", sub=True)
+        follow(self.g_pre, [r1])
+        follow(self.g_pre_self, [r3])
+        follow([self.g_pre, self.g_pre_self], [r4])
+        row(c, self.g_bass, help_text="在喇叭本身的低頻極限以下不提升，只衰減（避免推不動的低頻造成失真）。")
+        r = row(c, self.g_bass_hz, "只削不補的頻率", "0＝依量測自動偵測喇叭的低頻極限。", sub=True)
+        follow(self.g_bass, [r])
+        row(c, self.g_slope_on, help_text="去掉很窄、很陡的提升（這種提升通常只在單一位置有效）。")
+        r = row(c, self.g_slope, "提升的斜率上限", "每八度最多提升這麼多，建議 24 dB/oct。", sub=True)
+        follow(self.g_slope_on, [r])
+        row(c, self.g_soft, help_text="接近最大提升／衰減時平順收斂，不會突然被截平。")
+        row(c, self.g_conf, help_text="各量測位置差異大的頻段減少修正，避免只對一個點好、其他位置變差。")
         # ---- added features (defaults keep the original behaviour)
-        sep = QLabel("── 新增功能（預設關閉＝原本的演算法）──")
-        sep.setStyleSheet(f"color:{MUTED};")
-        f.addRow(sep)
         self.strength = QComboBox()
         for k in ("原本", "輕", "中", "強"):
             self.strength.addItem(k)
         self.strength.setCurrentText(s.get("strength", "原本"))
         self.strength.setToolTip("DRC 式校正強度：同時設定幅度視窗、相位視窗與後振鈴截斷。\n"
                                  "輕＝較短視窗、只修直達聲附近；強＝較長視窗、修到更多房間殘響。下面個別勾選的項目優先。")
-        f.addRow("校正強度", self.strength)
-        self.epw = QCheckBox("相位修正改用較短視窗（只修直達聲與早期反射的相位）")
+        c = card("校正強度與截斷", "參考 DRC-FIR／DRCDesigner 的新增功能；預設關閉＝原本的演算法。")
+        row(c, self.strength, "校正強度",
+            "一次設定幅度視窗、相位視窗與後振鈴截斷。輕＝只修直達聲附近；強＝修到更多房間殘響。下面個別勾選的項目優先。")
+        self.epw = QCheckBox("相位修正改用較短視窗")
         self.epw.setChecked(bool(s.get("ep_window", False)))
         self.epc = dsp(1, 30, s.get("ep_cycles", 4.0), " 週期", 0.5)
         self.ept = dsp(5, 500, s.get("ep_tmax_ms", 30.0), " ms", 5)
-        f.addRow("", self.epw)
-        f.addRow("　相位視窗長度", self.epc)
-        f.addRow("　相位視窗上限", self.ept)
-        self.fdt = QCheckBox("頻率相依截斷（低頻長、高頻短；DRC 的 ISPE／RT）")
+        row(c, self.epw, help_text="只修直達聲與早期反射的相位，不追房間後段的反射（換位置時較穩定）。")
+        ra = row(c, self.epc, "相位視窗長度", "每個頻率看幾個週期；越短越只看直達聲。", sub=True)
+        rb = row(c, self.ept, "相位視窗上限", "低頻視窗最長不超過這個時間。", sub=True)
+        follow(self.epw, [ra, rb])
+        self.fdt = QCheckBox("頻率相依截斷")
         self.fdt.setChecked(bool(s.get("fd_trunc", False)))
         self.fdpre = dsp(0.5, 50, s.get("fd_pre_cycles", 6.0), " 週期", 0.5)
         self.fdpost = dsp(2, 200, s.get("fd_post_cycles", 15.0), " 週期", 1)
-        f.addRow("", self.fdt)
-        f.addRow("　預振鈴保留", self.fdpre)
-        f.addRow("　後振鈴保留", self.fdpost)
+        row(c, self.fdt, help_text="濾波器的振鈴長度依頻率決定：低頻長、高頻短（DRC 的 ISPE／RT 作法）。")
+        ra = row(c, self.fdpre, "預振鈴保留", "主峰之前保留幾個週期。", sub=True)
+        rb = row(c, self.fdpost, "後振鈴保留", "主峰之後保留幾個週期。", sub=True)
+        follow(self.fdt, [ra, rb])
         self.hmode = QComboBox()
         self.hmode.addItem("原本（以最高峰值計算）", "原本")
         self.hmode.addItem("建議（ERB 平滑第 95 百分位 + 1 dB）", "建議")
         self.hmode.setCurrentIndex(max(self.hmode.findData(s.get("headroom_mode", "原本")), 0))
-        f.addRow("預留餘量的計算方式", self.hmode)
-        self.fixrs = QCheckBox("重採樣保持濾波器增益（修正升頻 +6 dB 並保留舊 Nyquist 以上頻段）")
+        row(c, self.hmode, "預留餘量的計算方式",
+            "原本：以濾波器最高的那個尖峰決定降多少。建議：用聽覺平滑後的增益，不會因為很窄的尖峰降太多音量。")
+        self.fixrs = QCheckBox("重採樣保持濾波器增益")
         self.fixrs.setChecked(bool(s.get("fix_resample", False)))
-        f.addRow("", self.fixrs)
+        row(c, self.fixrs, help_text="播放取樣率和設計時不同需要重採樣時，修正升頻 +6 dB 的問題並保留舊 Nyquist 以上的頻段。")
         # ---- all-pass phase notes (defaults keep the original behaviour)
-        sep = QLabel("── 相位工具（全通配對、分頻相位、VBA；預設關閉）──")
-        sep.setStyleSheet(f"color:{MUTED};")
-        f.addRow(sep)
-        self.apm = QCheckBox("左右全通配對（讓左右 excess phase 一致）")
+        c = card("相位工具", "全通配對、分頻相位、VBA；預設關閉。")
+        self.apm = QCheckBox("左右全通配對")
         self.apm.setChecked(bool(s.get("ap_match", False)))
         self.apm.setToolTip("自動找全通濾波器（頻率、Q、一般或時間反轉、必要時成對相反方向），\n讓左右喇叭的 excess phase 一致；每一段都檢查可聽的前回音。")
         self.apq = dsp(1, 30, s.get("ap_q", 10.0), "", 0.5)
         self.apf = dsp(200, 5000, s.get("ap_fmax", 2000.0), " Hz", 100)
-        self.aprev = QCheckBox("　允許時間反轉全通")
+        self.aprev = QCheckBox("允許時間反轉全通")
         self.aprev.setChecked(bool(s.get("ap_rev", True)))
         self.aprev.setToolTip("時間反轉全通會產生前回音，每一段都會檢查可聽度；超過上限就降低 Q 或放棄。")
         self.appre = dsp(-60, -10, s.get("ap_pre_db", -30.0), " dB", 1)
-        f.addRow("", self.apm)
-        f.addRow("　全通 Q 上限", self.apq)
-        f.addRow("　配對頻率上限", self.apf)
-        f.addRow("", self.aprev)
-        f.addRow("　前回音上限（建議 −30）", self.appre)
-        self.apsame = QCheckBox("　左右用同樣的視窗長度（都 500 ms，建議）")
+        row(c, self.apm, help_text="自動找全通濾波器，讓左右喇叭的 excess phase 一致（可在「分析」頁的相位（excess）圖確認）。"
+                                   "每一段都檢查可聽的前回音。")
+        ra = row(c, self.apq, "全通 Q 上限", "越高越能修窄的相位差，但振鈴越長。建議 10。", sub=True)
+        rb = row(c, self.apf, "配對頻率上限", "只配對這個頻率以下的相位差，建議 2000 Hz。", sub=True)
+        rc = row(c, self.aprev, help_text="時間反轉全通能修正更多相位但會產生前回音；超過下面的上限就降低 Q 或放棄。", sub=True)
+        rd = row(c, self.appre, "前回音上限", "建議 −30 dB。", sub=True)
+        self.apsame = QCheckBox("左右用同樣的視窗長度（都 500 ms，建議）")
         self.apsame.setChecked(bool(s.get("ap_same_win", True)))
         self.apsame.setToolTip("比較左右相位時兩邊應該用同樣的視窗；房間低頻餘音比 500 ms 長時，\n"
                                "左右視窗不同本身就會造成假的低頻相位差。\n"
                                "取消勾選＝筆記的設定（左 500 ms、右 1000 ms）。")
-        f.addRow("", self.apsame)
+        re_ = row(c, self.apsame, help_text="左右視窗不同本身就會造成假的低頻相位差。取消勾選＝筆記的設定（左 500 ms、右 1000 ms）。",
+                  sub=True)
+        follow(self.apm, [ra, rb, rc, rd, re_])
         self.xo = QCheckBox("分頻相位線性化")
         self.xo.setChecked(bool(s.get("xo_phase", False)))
         self.xo.setToolTip("自動找出喇叭分頻器造成的相位轉動（1 或 2 階全通模型），用時間反轉全通抵消。")
         self.xohz = dsp(0, 5000, s.get("xo_hz", 0.0), " Hz", 50)
-        f.addRow("", self.xo)
-        f.addRow("　分頻點（0＝自動搜尋；Tannoy Arden 約 1100）", self.xohz)
+        row(c, self.xo, help_text="自動找出喇叭分頻器造成的相位轉動（1 或 2 階全通模型），用時間反轉全通抵消。")
+        r = row(c, self.xohz, "分頻點", "0＝自動搜尋；Tannoy Arden 約 1100 Hz。", sub=True)
+        follow(self.xo, [r])
         self.vba = QCheckBox("VBA 低頻模組")
         self.vba.setChecked(bool(s.get("vba", False)))
         self.vba.setToolTip("加一個延遲、反相、低通的副本，抵消後牆等強烈的低頻反射；\n延遲與強度依量測自動搜尋，沒有改善就不使用。")
         self.vbafc = dsp(40, 300, s.get("vba_fc", 120.0), " Hz", 10)
-        f.addRow("", self.vba)
-        f.addRow("　VBA 低通頻率", self.vbafc)
+        row(c, self.vba, help_text="加一個延遲、反相、低通的副本，抵消後牆等強烈的低頻反射；延遲與強度依量測自動搜尋，沒有改善就不使用。")
+        r = row(c, self.vbafc, "VBA 低通頻率", "副本只含這個頻率以下的低頻，建議 120 Hz。", sub=True)
+        follow(self.vba, [r])
         m = win.mcfg
-        sep = QLabel("── 量測與分析（全部模式共用；預設關閉）──")
-        sep.setStyleSheet(f"color:{MUTED};")
-        f.addRow(sep)
+        c = card("量測與分析", "全部模式共用；預設關閉。")
         self.micmp = QCheckBox("麥克風校正檔用最小相位版本")
         self.micmp.setChecked(bool(m.get("mic_minphase", False)))
         self.micmp.setToolTip("原本只修正麥克風的幅度；打開後也修正它的相位（由幅度推算最小相位）。改變後會重新分析。")
         self.robust = QCheckBox("重複掃頻：次取樣對齊＋剔除異常")
         self.robust.setChecked(bool(m.get("sweep_robust", False)))
         self.robust.setToolTip("重複次數 2 以上才有作用：每次掃頻以次取樣精度對齊，\n和其他次差異太大（噪音、有人走動）的一次不列入平均。")
-        f.addRow("", self.micmp)
-        f.addRow("", self.robust)
+        row(c, self.micmp, help_text="原本只修正麥克風的幅度；打開後也修正它的相位（由幅度推算最小相位）。改變後會重新分析。")
+        row(c, self.robust, help_text="「測量設定」的重複次數 2 以上才有作用：每次掃頻精確對齊，"
+                                      "和其他次差異太大（噪音、有人走動）的一次不列入平均。")
+        col.addStretch(1)
         ok = GradientButton("完成")
         ok.clicked.connect(self.accept)
         outer.addWidget(ok)
@@ -524,7 +598,7 @@ class AdvancedDialog(QDialog):
         scr = self.screen().availableGeometry() if self.screen() else None
         wmax = int(scr.width() * 0.9) if scr else 1200
         hmax = int(scr.height() * 0.85) if scr else 820
-        self.resize(min(body.sizeHint().width() + sc.verticalScrollBar().sizeHint().width() + 40, wmax),
+        self.resize(min(max(body.sizeHint().width() + sc.verticalScrollBar().sizeHint().width() + 40, 760), wmax),
                     min(body.sizeHint().height() + 90, hmax))
 
     def accept(self):
