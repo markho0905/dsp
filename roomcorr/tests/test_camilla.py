@@ -114,3 +114,26 @@ def test_end_to_end_bypass_delay_and_level():
         ref = 0.5 * t * x[:, c]
         assert np.allclose(y[1440:1440 + n, c], ref, atol=1e-9)
         assert np.allclose(y[:1440, c], 0.0)
+
+
+def test_search_includes_local_bin():
+    import importlib
+    assert "~/.local/bin/camilladsp" in importlib.reload(C).SEARCH
+
+
+def test_launcher_script_is_never_used(tmp_path, monkeypatch):
+    """A .command / shell script next to camilladsp must not be mistaken for the program (running it with
+    --version would start its own audio chain).  A real executable found elsewhere is used instead."""
+    script = tmp_path / "啟動controller模式.command"
+    script.write_text("#!/bin/bash\nsleep 100\n")
+    script.chmod(0o755)
+    assert not C.is_program(str(script))
+    assert not C.is_program(str(tmp_path))
+    real = tmp_path / "bin" / "camilladsp"
+    real.parent.mkdir()
+    real.write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64)   # Mach-O 64-bit header
+    real.chmod(0o755)
+    monkeypatch.setattr(C, "SEARCH", (str(real),))
+    monkeypatch.setattr(C.shutil, "which", lambda _n: None)
+    assert C.is_program(str(real))
+    assert C.find_binary(str(script)) == str(real)

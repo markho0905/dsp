@@ -30,14 +30,31 @@ from roomcorr_paths import APP_DIR
 WORK_DIR = os.path.join(APP_DIR, "camilladsp")
 CONFIG = os.path.join(WORK_DIR, "roomcorr.yml")
 LOG = os.path.join(WORK_DIR, "camilladsp.log")
-SEARCH = ("~/camilladsp/camilladsp", "~/Desktop/camilladsp/camilladsp", "~/Desktop/camilladsp",
-          "~/Downloads/camilladsp", "/usr/local/bin/camilladsp", "/opt/homebrew/bin/camilladsp")
+SEARCH = ("~/camilladsp/camilladsp", "~/camilladsp/bin/camilladsp", "~/Desktop/camilladsp/camilladsp",
+          "~/Desktop/camilladsp", "~/Downloads/camilladsp", "~/.local/bin/camilladsp", "~/homebrew/bin/camilladsp",
+          "/usr/local/bin/camilladsp", "/opt/homebrew/bin/camilladsp")
+# compiled executables: Mach-O (thin / fat, either byte order) and ELF.  Scripts (#!...) are never run.
+_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+          b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\x7fELF")
+
+
+def is_program(p):
+    """True for a compiled executable file.  A launcher script (e.g. a .command that starts camilladsp itself)
+    is rejected: running it with --version would start its own audio processes instead of answering."""
+    if not p or not os.path.isfile(p) or not os.access(p, os.X_OK):
+        return False
+    try:
+        with open(p, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return head in _MAGIC
 
 
 def find_binary(hint=""):
     """Path of a camilladsp executable: the configured one, then PATH, then common download places."""
     for p in [hint] + [shutil.which("camilladsp") or ""] + [os.path.expanduser(s) for s in SEARCH]:
-        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+        if is_program(p):
             return p
     return None
 
