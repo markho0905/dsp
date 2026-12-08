@@ -86,7 +86,31 @@ def test_end_to_end_matches_builtin_convolution():
     trims = [10 ** (-3.0 / 20), 10 ** (1.5 / 20), 1.0]
     for o in p.outputs:
         c = o["channel"]
-        ref = sum(fftconvolve(x[:, i], np.asarray(h, np.float32).astype(float) * gn) for i, h, gn in o["paths"])
-        ref = ref[:n] * g * trims[c]
+        ref = sum(fftconvolve(x[:, i], np.asarray(h, np.float32).astype(float) * gn)[:n] for i, h, gn in o["paths"])
+        ref = ref * g * trims[c]
         err = 20 * np.log10(np.linalg.norm(y[:n, c] - ref) / np.linalg.norm(ref))
         assert err < -100, (c, err)
+
+
+@pytest.mark.skipif(_binary() is None, reason="no camilladsp binary")
+def test_end_to_end_bypass_delay_and_level():
+    import json
+    b = _binary()
+    ver = C.binary_version(b)[:2]
+    rng = np.random.default_rng(3)
+    n = FS // 4
+    x = rng.standard_normal((n, 2)) * 0.05
+    with tempfile.TemporaryDirectory() as d:
+        inp, out = os.path.join(d, "in.raw"), os.path.join(d, "out.raw")
+        np.concatenate([x, np.zeros((FS // 4, 2))]).astype("<f8").tofile(inp)
+        cfg = C.build_config(None, FS, 1024, 2, inp, out, None, bypass_gain=0.5, bypass_delay=1440,
+                             ch_gain_db=(0.0, -6.0), version=ver, backend="File")
+        cp = os.path.join(d, "c.yml")
+        json.dump(cfg, open(cp, "w"))
+        r = subprocess.run([b, cp], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        y = np.fromfile(out, "<f8").reshape(-1, 2)
+    for c, t in ((0, 1.0), (1, 10 ** (-6 / 20))):
+        ref = 0.5 * t * x[:, c]
+        assert np.allclose(y[1440:1440 + n, c], ref, atol=1e-9)
+        assert np.allclose(y[:1440, c], 0.0)
