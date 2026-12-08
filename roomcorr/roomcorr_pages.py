@@ -306,8 +306,10 @@ class AnalysisPage(QWidget):
         self.seg_span.changed.connect(self.on_span)
         hr.addWidget(self.seg_view)
         hr.addStretch(1)
-        self.ep_win = "notes"                         # added: excess-phase window (notes: L 500 / R 1000 ms)
-        self.seg_epwin = Segmented([("左 500／右 1000 ms", "notes"), ("左右都 500 ms", "same")], "notes", small=True)
+        # added: excess-phase window.  Default: the same 500 ms for both speakers (a fair L/R comparison);
+        # the all-pass notes' L 500 / R 1000 ms stays available for comparison with them.
+        self.ep_win = "same"
+        self.seg_epwin = Segmented([("左右都 500 ms", "same"), ("筆記：左 500／右 1000 ms", "notes")], "same", small=True)
         self.seg_epwin.changed.connect(self.on_epwin)
         self.seg_epwin.setVisible(False)
         hr.addWidget(self.seg_epwin)

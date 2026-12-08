@@ -444,7 +444,7 @@ def phase_stage(an, p, hs, hx, nfft):
     if getattr(p, "ap_match", False):
         ep, cons = {}, {}
         for c in "LR":
-            w = 500.0 if (c == "L" or getattr(p, "ap_same_win", False)) else 1000.0   # option: both 500 ms
+            w = 500.0 if (c == "L" or getattr(p, "ap_same_win", True)) else 1000.0    # default: both 500 ms
             ep[c], cons[c] = channel_excess(irs(c), fs, w, cal, h=hs[c], consistency=True)
         ring = min(25.0, 0.8 * min(peak_ms.values()))
         allow_rev = bool(getattr(p, "ap_rev", True)) and ring >= 3.0
