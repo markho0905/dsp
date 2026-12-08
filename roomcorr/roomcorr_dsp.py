@@ -77,10 +77,45 @@ def minphase(mag, nfft):
     return np.exp(lm + 1j * R.minphase_phase(lm, nfft))
 
 
+def xfade_weight(f, fb, xw=1.0):
+    """Low-band weight for the mixed-phase crossfade: 1 below fb*2^(-xw/2), 0 above fb*2^(+xw/2), raised cosine on a
+    log-frequency axis in between.  The high-band weight is 1 - this, so the two always add up to one."""
+    x = np.log2(np.maximum(np.asarray(f, float), 1e-9) / float(fb)) / max(float(xw), 1e-6)
+    return np.where(x <= -0.5, 1.0, np.where(x >= 0.5, 0.0, 0.5 + 0.5 * np.cos(np.pi * (x + 0.5))))
+
+
+_MIXED_NFFT = 1 << 16
+
+
+def _mixed(mag_fn, blk, f, fs, nfft):
+    """Mixed-phase version of a block (added option, used only for phase == "mixed").
+    Its magnitude is split on a log-frequency crossfade at blk["fb"]: the low part gets minimum phase (natural, like an
+    IIR), the high part zero phase (linear).  The product has exactly the block's magnitude.  Minimum phase is linear in
+    log-magnitude, so doing this per block equals doing it for the whole chain at once."""
+    fb, xw = float(blk.get("fb", 400.0)), float(blk.get("xw", 1.0))
+    f = np.asarray(f, float)
+    if nfft and len(f) == nfft // 2 + 1:
+        fu, n = f, nfft
+    else:
+        n = _MIXED_NFFT
+        fu = rfftfreq(n, 1 / fs)
+    mag = np.maximum(np.abs(mag_fn(fu)), 1e-9)
+    lm = np.log(mag)
+    ph = R.minphase_phase(xfade_weight(fu, fb, xw) * lm, n)
+    if fu is f:
+        return mag * np.exp(1j * ph)
+    magf = np.maximum(np.abs(mag_fn(f)), 1e-9)
+    return magf * np.exp(1j * np.interp(f, fu, np.unwrap(ph)))
+
+
 def block_response(blk, f, fs, nfft):
     """Complex response of one chain block on rfft bins; linear-phase blocks return a real (zero-phase) response."""
     t = blk["type"]
     ph = blk.get("phase", "natural")
+    if ph == "mixed" and t in ("lowpass", "highpass", "peq"):
+        plain = dict(blk, phase="natural")
+        h = _mixed(lambda ff: block_response(plain, ff, fs, 0), blk, f, fs, nfft)
+        return -h if (t != "peq" and blk.get("invert")) else h
     if t in ("lowpass", "highpass"):
         h = xo_response(blk.get("family", "linkwitz-riley"), int(blk.get("order", 4)), blk["fc"], f, t == "highpass")
         if ph == "linear":
@@ -108,7 +143,7 @@ def chain_response(chain, fs, nfft):
     lin = False
     for blk in chain:
         H = H * block_response(blk, f, fs, nfft)
-        lin = lin or blk.get("phase") == "linear"
+        lin = lin or blk.get("phase") in ("linear", "mixed")     # mixed blocks have a zero-phase (linear) part
     return f, H, lin
 
 

@@ -182,6 +182,10 @@ class Model:
             irsum = sum(np.pad(irs[c], (0, n - len(irs[c]))) for c in "LR")
             md, mx = T.modal_decay(irsum, self.an.fs)
             out["decay_med"], out["decay_max"] = md, mx
+            # added: energy that arrives more than 1 ms before the main peak (filter pre-ringing), % of the total
+            pk = int(np.argmax(np.abs(irsum)))
+            e = irsum.astype(float) ** 2
+            out["pre_ring"] = float(np.sum(e[:max(pk - int(0.001 * self.an.fs), 0)]) / (np.sum(e) + TINY) * 100)
             out["c50"], out["d50"] = T.clarity(irsum, self.an.fs)
             for k, v in T.iccc(irs["L"], irs["R"], self.an.fs).items():
                 out[f"iccc_{k}"] = v
@@ -191,12 +195,30 @@ class Model:
 
 
 # ====================================================================== optimiser
+BOUNDARY_CANDIDATES = (200, 250, 315, 400, 500, 630, 800)
+DEFAULT_WEIGHTS = dict(freq=30.0, decay=25.0, impulse=15.0, gd=15.0, coherence=15.0)
+SCORE_NAMES = dict(freq="頻響", decay="衰減", impulse="脈衝", gd="群延遲", coherence="合成")
+
+
 class Options:
     def __init__(self, max_boost=3.0, max_cut=12.0, n_peq=10, f_iir=400.0, align=True, level=True,
-                 speech=True, decay=True, fmin=None, fmax=None):
+                 speech=True, decay=True, fmin=None, fmax=None,
+                 auto_boundary=False, boundary_candidates=None, weights=None, xfade=False, xfade_oct=1.0):
         self.max_boost, self.max_cut, self.n_peq, self.f_iir = max_boost, max_cut, n_peq, f_iir
         self.align, self.level, self.speech, self.decay = align, level, speech, decay
         self.fmin, self.fmax = fmin, fmax
+        # added options (all off = original behaviour)
+        self.auto_boundary = auto_boundary
+        self.boundary_candidates = list(boundary_candidates or BOUNDARY_CANDIDATES)
+        self.weights = dict(weights or DEFAULT_WEIGHTS)
+        self.xfade, self.xfade_oct = xfade, xfade_oct
+
+    def copy(self, **kw):
+        o = Options()
+        o.__dict__.update(self.__dict__)
+        o.boundary_candidates, o.weights = list(self.boundary_candidates), dict(self.weights)
+        o.__dict__.update(kw)
+        return o
 
 
 def _weights(m, ch, o):
@@ -309,6 +331,8 @@ def optimise(m, chain0, o, prog=lambda s: None):
                 continue
             chain.append(dict(type="peq", shape="peaking", fc=round(float(fc), 1), q=round(float(q), 2),
                               gain=round(float(g), 1), phase="natural" if fc < o.f_iir else "linear", ch=c, auto=True))
+            if getattr(o, "xfade", False):       # added: smooth log-frequency crossfade instead of a hard split
+                chain[-1].update(phase="mixed", fb=float(o.f_iir), xw=float(o.xfade_oct))
         notes.append(f"{'左' if c == 'L' else '右'}聲道：{len([p for p in peqs if abs(p[2]) >= 0.3])} 個 PEQ，"
                      f"範圍 {fmin:.0f} Hz–{fmax / 1000:g} kHz，加權誤差 {np.sqrt(c0):.2f} → {np.sqrt(cur):.2f} dB")
     # ---- 2b. channel balance after EQ (cut the louder channel only)
@@ -379,6 +403,78 @@ def optimise(m, chain0, o, prog=lambda s: None):
     return chain, notes
 
 
+# ====================================================================== added: overall score + boundary search
+def score_parts(before, after):
+    """Each part as after / before (1 = unchanged, < 1 = better), so dB, ms and % are never added directly.
+    Parts whose metrics are missing (no centre measurement) are left out."""
+    def ratio(a, b, floor):
+        """floor = a level that is already negligible (so tiny residuals cannot swing the ratio)."""
+        a, b = float(a), float(b)
+        if not (np.isfinite(a) and np.isfinite(b)):
+            return None
+        return float(np.clip((max(b, 0.0) + floor) / (max(a, 0.0) + floor), 0.0, 3.0))
+
+    def mean_ratio(pairs):
+        r = [x for x in (ratio(*p) for p in pairs) if x is not None]
+        return float(np.mean(r)) if r else None
+
+    def get(d, k):
+        return d.get(k, np.nan)
+    rms = [f"rms_{b}_{c}" for b in ("lo", "mid", "hi") for c in "LR"]
+    # floors: 0.25 dB RMS, 10 ms decay, 0.1 % pre-ringing energy, 2 % late energy, 1 ms group-delay spread,
+    # 2 % coherence loss
+    parts = {"freq": mean_ratio([(get(before, k), get(after, k), 0.25) for k in rms]),
+             "decay": mean_ratio([(get(before, k), get(after, k), 10.0) for k in ("decay_med", "decay_max")]),
+             "impulse": mean_ratio([(get(before, "pre_ring"), get(after, "pre_ring"), 0.1),
+                                    (100 - get(before, "d50"), 100 - get(after, "d50"), 2.0)]),
+             "gd": ratio(get(before, "gd_L") + get(before, "gd_R"), get(after, "gd_L") + get(after, "gd_R"), 1.0),
+             "coherence": ratio(100 - get(before, "coh"), 100 - get(after, "coh"), 2.0)}
+    return {k: v for k, v in parts.items() if v is not None}
+
+
+def total_score(parts, weights=None):
+    """Weighted mean of the parts (weights are renormalised over the parts that exist).  Lower is better."""
+    w = dict(weights or DEFAULT_WEIGHTS)
+    ks = [k for k in parts if w.get(k, 0) > 0]
+    tw = sum(w[k] for k in ks)
+    return float(sum(w[k] * parts[k] for k in ks) / tw) if tw > 0 else 1.0
+
+
+def optimise_auto(m, chain0, o, prog=lambda s: None, taps=16384, top=3):
+    """Try every boundary in o.boundary_candidates and keep the one whose complete filter scores best.
+    Stage 1: every candidate without the L/R alignment step (fast).  Stage 2: the best `top` again with the user's
+    alignment setting.  Returns (chain, notes, ranking); ranking = list of dict(boundary, score, parts, chain, notes)."""
+    before = m.metrics(chain0, taps)
+    cands = sorted(set(float(x) for x in o.boundary_candidates))
+    stage1 = []
+    for i, fb in enumerate(cands):
+        prog(f"分界搜尋 {i + 1}/{len(cands)}：{fb:.0f} Hz…")
+        ch, nt = optimise(m, chain0, o.copy(f_iir=fb, align=False))
+        parts = score_parts(before, m.metrics(ch, taps))
+        stage1.append(dict(boundary=fb, score=total_score(parts, o.weights), parts=parts, chain=ch, notes=nt))
+    stage1.sort(key=lambda r: r["score"])
+    ranking = stage1
+    if o.align and m.has_center:
+        ranking = []
+        for i, r in enumerate(stage1[:top]):
+            prog(f"完整評估 {i + 1}/{min(top, len(stage1))}：{r['boundary']:.0f} Hz（含左右相位對齊）…")
+            ch, nt = optimise(m, chain0, o.copy(f_iir=r["boundary"]))
+            parts = score_parts(before, m.metrics(ch, taps))
+            ranking.append(dict(boundary=r["boundary"], score=total_score(parts, o.weights), parts=parts, chain=ch,
+                                notes=nt))
+        ranking.sort(key=lambda r: r["score"])
+        ranking += stage1[top:]
+    best = ranking[0]
+    w = o.weights
+    notes = list(best["notes"])
+    notes.append(f"自動分界：選 {best['boundary']:.0f} Hz（{len(cands)} 個候選比較完整濾波器；分數 1.00＝不變，越低越好；"
+                 f"權重 頻響 {w['freq']:g}／衰減 {w['decay']:g}／脈衝 {w['impulse']:g}／群延遲 {w['gd']:g}／合成 {w['coherence']:g}）")
+    for k, r in enumerate(ranking[:top]):
+        pt = "、".join(f"{SCORE_NAMES[n]} {r['parts'][n]:.2f}" for n in SCORE_NAMES if n in r["parts"])
+        notes.append(f"  第 {k + 1} 名 {r['boundary']:.0f} Hz：總分 {r['score']:.2f}（{pt}）")
+    return best["chain"], notes, ranking
+
+
 def metrics_table(before, after):
     rows = [("左 RMS 偏差 20–200 Hz", "rms_lo_L", "dB"), ("左 RMS 偏差 200–2k", "rms_mid_L", "dB"),
             ("左 RMS 偏差 2k–20k", "rms_hi_L", "dB"),
@@ -389,6 +485,7 @@ def metrics_table(before, after):
             ("L+R 合成一致性 40–400 Hz", "coh", "%"),
             ("群延遲起伏 30–300 Hz（左）", "gd_L", "ms"), ("群延遲起伏 30–300 Hz（右）", "gd_R", "ms"),
             ("低頻衰減 30–250 Hz 降 20 dB（中位）", "decay_med", "ms"), ("低頻衰減（最長）", "decay_max", "ms"),
+            ("前振鈴能量（峰值前 1 ms 以上）", "pre_ring", "%"),
             ("RT（T20）125 Hz", "t20_125", "s"), ("RT（T20）500 Hz", "t20_500", "s"), ("RT（T20）2 kHz", "t20_2000", "s"),
             ("清晰度 C50", "c50", "dB"), ("清晰度 D50", "d50", "%"),
             ("左右相關性 ICCC 0–10 ms", "iccc_10", "%"), ("左右相關性 ICCC 0–20 ms", "iccc_20", "%"),
@@ -400,6 +497,6 @@ def metrics_table(before, after):
         a, b = before[k], after[k]
         if a != a or b != b:
             continue
-        fmt = "{:.2f}" if u == "s" else ("{:.0f}" if u in ("ms", "%") else "{:+.1f}" if k == "bal" else "{:.1f}")
+        fmt = "{:.2f}" if (u == "s" or k == "pre_ring") else ("{:.0f}" if u in ("ms", "%") else "{:+.1f}" if k == "bal" else "{:.1f}")
         out.append(f"{name:<24}{fmt.format(a):>8} → {fmt.format(b):<8}{u}")
     return out

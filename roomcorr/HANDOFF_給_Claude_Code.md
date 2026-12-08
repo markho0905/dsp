@@ -180,3 +180,12 @@
 - 依 `camilladsp --version` 產生對應語法：v2 `channel`、v3+ `channels`、v5 `delay_unit`；v3+ 用 AsyncSinc Balanced（BlackHole 與 DAC 時脈不同），v2 用 BalancedAsync。
 - 「輸出裝置」對話框：播放引擎、camilladsp 位置（空白＝自動找 PATH、~/camilladsp、~/Downloads…）。
 - 測試 `tests/test_camilla.py`：設定結構（v2/v3/v5）；有 binary 時（`CAMILLADSP=路徑`）用 File 後端端到端比對：輸出與內建卷積誤差 < −100 dB（L、R、低音砲），Bypass 延遲與音量逐樣本正確。雲端用 `cargo install camilladsp --version 5.0.0-beta.1 --no-default-features --features dummy-backend`（需 libasound2-dev）驗證過。
+- 2026-12-08 補充：`find_binary` 只接受編譯好的執行檔（Mach-O／ELF），設定成啟動腳本（.command）時改用自動搜尋；搜尋加上 `~/.local/bin`（使用者 Mac 上的 camilladsp 4.1.3 在這裡）。「左右喇叭音量」也放進「輸出裝置」視窗，與匯出頁同步（`MainWindow.balanceChanged`）。
+
+## 一鍵最佳化：自動分界、綜合評分、交叉漸變混合相位（2026-12-08，全部是選項，預設關閉；關閉時 optimise／metrics／chain_fir／chain_response 與 main 逐位元相同）
+- 交叉漸變混合相位：區塊 `phase="mixed"`（`fb` 分界 Hz、`xw` 漸變寬度 oct）。`roomcorr_dsp.block_response` 把該區塊的 log 幅度用對數頻率 raised-cosine 權重拆成低頻（最小相位）＋高頻（零相位），幅度完全不變；最小相位對 log 幅度是線性的，所以逐區塊處理＝整串一起處理。`chain_response` 把 mixed 視為含線性部分（taps//2 延遲）。
+- `Model.metrics` 只新增 `pre_ring`（峰值前 1 ms 以前的能量 %）；評估表多一列。
+- `score_parts(before, after)`：五項都是 after/before 比值（1＝不變），每項有「可忽略」下限（0.25 dB、10 ms、0.1 %、2 %、1 ms、2 %），避免很小的殘差把比值放大；`total_score` 依權重（預設 頻響 30／衰減 25／脈衝 15／群延遲 15／合成 15，使用者指定）加權平均，缺的項目自動重新正規化。
+- `optimise_auto`：候選 200/250/315/400/500/630/800 Hz；第一階段不含左右相位對齊全部評估，第二階段前三名含對齊完整評估；回傳 (chain, notes, ranking)，notes 列前三名與各項分數。合成房間約 27 秒。
+- FIR 工具「一鍵最佳化」卡片：兩個新開關（預設關）、漸變寬度、五個權重；結果文字改成可捲動。區塊相位選單多「混合」。
+- 測試 `tests/test_firopt_auto.py`（7 個）。
