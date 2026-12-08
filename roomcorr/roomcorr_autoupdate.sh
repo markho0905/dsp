@@ -4,6 +4,7 @@
 #   * RoomCorr was running            -> close it and open the new version (otherwise it is not opened)
 #   * nothing new / offline / local edits that the update would overwrite / local commits -> do nothing
 # Log: ~/Library/Logs/RoomCorr-autoupdate.log
+# (-i: the framework Python on macOS shows up as ".../MacOS/Python roomcorr_app.py", capital P)
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 HERE="$(cd "$(dirname "$0")" && pwd)"          # .../dsp/roomcorr
 REPO="$(cd "$HERE/.." && pwd)"                 # .../dsp
@@ -23,7 +24,7 @@ if ! git merge-base --is-ancestor "$LOCAL" "$REMOTE"; then
   exit 0
 fi
 RUNNING=0
-pgrep -f "python[^ ]* .*roomcorr_app\.py" >/dev/null 2>&1 && RUNNING=1
+pgrep -if "python[^ ]* .*roomcorr_app\.py" >/dev/null 2>&1 && RUNNING=1
 # git refuses by itself when the update would overwrite local edits; nothing is lost
 if ! OUT="$(git merge --ff-only -q "$REMOTE" 2>&1)"; then
   log "略過：無法更新（多半是有自己改過的檔案）：$(echo "$OUT" | head -3 | tr '\n' ' ')"
@@ -32,7 +33,7 @@ fi
 NEW="$(git log --oneline -1)"
 log "已更新：$NEW"
 if [ "$RUNNING" = 1 ]; then
-  pkill -f "python[^ ]* .*roomcorr_app\.py" 2>/dev/null
+  pkill -if "python[^ ]* .*roomcorr_app\.py" 2>/dev/null
   sleep 2
   if [ -x "$HERE/.venv/bin/python" ]; then
     cd "$HERE" && nohup "$HERE/.venv/bin/python" roomcorr_app.py >/dev/null 2>&1 &

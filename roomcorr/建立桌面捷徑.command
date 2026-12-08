@@ -12,7 +12,7 @@ cat > "$HERE/.desktop_launch.sh" <<EOF
 #!/bin/bash
 # Run by ~/Desktop/RoomCorr.app (made by 建立桌面捷徑.command).
 cd "$HERE" || exit 1
-if pgrep -f "python[^ ]* .*roomcorr_app\.py" >/dev/null 2>&1; then
+if pgrep -if "python[^ ]* .*roomcorr_app\.py" >/dev/null 2>&1; then
   osascript -e 'display notification "RoomCorr 已經開著了（在選單列圖示裡）" with title "RoomCorr"'
   exit 0
 fi
