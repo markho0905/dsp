@@ -197,17 +197,25 @@ class AudioDialog(QDialog):
         if not cam:
             self.cam_note.setText("")
             return
-        from roomcorr_camilla import binary_version, find_binary
-        b = find_binary(self.cam_bin.text().strip())
+        from roomcorr_camilla import binary_version, find_binary, is_program
+        hint = self.cam_bin.text().strip()
+        bad = ""
+        if hint and not is_program(hint):
+            bad = f"「{os.path.basename(hint)}」不是 camilladsp 程式本身（可能是啟動腳本或資料夾），不會執行它。"
+            hint = ""
+        b = find_binary(hint)
         if b is None:
-            self.cam_note.setText("找不到 camilladsp：下載 macOS 版解壓縮到 ~/camilladsp/，或按「選擇…」指定。")
+            self.cam_note.setText(bad + "找不到 camilladsp：下載 macOS 版解壓縮到 ~/camilladsp/，或按「選擇…」指定。")
             return
+        if bad:
+            self.cam_bin.setText(b)
+            bad += "已改用自動找到的："
         try:
             ver = binary_version(b)[2]
         except Exception as e:  # noqa: BLE001
             self.cam_note.setText(str(e))
             return
-        self.cam_note.setText(f"使用 {b}（{ver}）。播放時音量表不會動（由 CamillaDSP 處理）；"
+        self.cam_note.setText(bad + f"使用 {b}（{ver}）。播放時音量表不會動（由 CamillaDSP 處理）；"
                               f"切換模式、Bypass、左右音量都會即時套用。")
 
     def rescan(self):
