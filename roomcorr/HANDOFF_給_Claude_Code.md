@@ -174,3 +174,9 @@
 - UI：「進階設定」新增「相位工具」與「量測與分析」兩段（對話框改成可捲動）。
 - 測試：`tests/test_phase_tools.py`。
 - 2026-12-08：excess phase 檢視新增「左 500／右 1000 ms ↔ 左右都 500 ms」切換（左右視窗不同時，餘音長的房間低頻會多出假的相位差）；偏差曲線依各位置相位一致度（左×右 ≥ 0.6）分成實線與淡色，只列出一致頻段的 >30° 偏差並說明淡色比例。設計端對應選項 `ap_same_win`。之後改成預設「左右都 500 ms」（檢視與 `ap_same_win=True`），筆記的 500／1000 ms 保留為選項；只在打開全通配對時影響設計。
+
+## CamillaDSP 播放引擎（2026-12-08，選項；預設仍是內建 Python 引擎）
+- `roomcorr_camilla.py`：`CamillaEngine` 介面和 `Engine` 相同；每次變更（模式、Bypass、預覽、微調）寫出各路徑 FIR 的 WAV 和設定檔（JSON 格式，YAML 相容），用 SIGHUP 讓 camilladsp 重新載入。路由：expand mixer（每條 FIR 路徑一聲道，含路徑增益／反相）→ 每路徑 Conv → collect mixer → 總微調、左右微調；Bypass 為直通＋中頻音量對齊＋濾波器延遲。
+- 依 `camilladsp --version` 產生對應語法：v2 `channel`、v3+ `channels`、v5 `delay_unit`；v3+ 用 AsyncSinc Balanced（BlackHole 與 DAC 時脈不同），v2 用 BalancedAsync。
+- 「輸出裝置」對話框：播放引擎、camilladsp 位置（空白＝自動找 PATH、~/camilladsp、~/Downloads…）。
+- 測試 `tests/test_camilla.py`：設定結構（v2/v3/v5）；有 binary 時（`CAMILLADSP=路徑`）用 File 後端端到端比對：輸出與內建卷積誤差 < −100 dB（L、R、低音砲），Bypass 延遲與音量逐樣本正確。雲端用 `cargo install camilladsp --version 5.0.0-beta.1 --no-default-features --features dummy-backend`（需 libasound2-dev）驗證過。

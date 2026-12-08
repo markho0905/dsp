@@ -12,7 +12,7 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
-                               QProgressBar, QScrollArea, QFrame,
+                               QProgressBar, QScrollArea, QFrame, QLineEdit,
                                QPushButton, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 from scipy import signal
@@ -109,6 +109,30 @@ class AudioDialog(QDialog):
         f.addRow("緩衝", self.cb_block)
         f.addRow("", self.match)
         f.addRow("輸出微調", row)
+        # added: playback engine (built-in = original)
+        self.cb_engine = QComboBox()
+        self.cb_engine.addItem("內建（Python）", "builtin")
+        self.cb_engine.addItem("CamillaDSP（編譯好的卷積引擎，較穩定）", "camilladsp")
+        self.cb_engine.setCurrentIndex(max(self.cb_engine.findData(a.get("engine", "builtin")), 0))
+        f.addRow("播放引擎", self.cb_engine)
+        self.cam_bin = QLineEdit(a.get("camilla_bin", ""))
+        self.cam_bin.setPlaceholderText("camilladsp 程式的位置（留空＝自動尋找）")
+        b_cam = QPushButton("選擇…")
+        b_cam.clicked.connect(self.choose_camilla)
+        rc = QHBoxLayout()
+        rc.addWidget(self.cam_bin, 1)
+        rc.addWidget(b_cam)
+        self.cam_row = QWidget()
+        self.cam_row.setLayout(rc)
+        rc.setContentsMargins(0, 0, 0, 0)
+        f.addRow("CamillaDSP 位置", self.cam_row)
+        self.cam_note = QLabel("")
+        self.cam_note.setWordWrap(True)
+        self.cam_note.setStyleSheet("color:#55617A;font-size:11px;")
+        f.addRow("", self.cam_note)
+        self.cb_engine.currentIndexChanged.connect(self.engine_note)
+        self.cam_bin.editingFinished.connect(self.engine_note)
+        self.engine_note()
         self.meters = []
         for n in ("L", "R"):
             pb = QProgressBar()
@@ -127,6 +151,31 @@ class AudioDialog(QDialog):
         self.tm.timeout.connect(self.tick)
         self.tm.start(60)
         self.refresh()
+
+    def choose_camilla(self):
+        p, _ = QFileDialog.getOpenFileName(self, "選擇 camilladsp 程式", os.path.expanduser("~"))
+        if p:
+            self.cam_bin.setText(p)
+            self.engine_note()
+
+    def engine_note(self):
+        cam = self.cb_engine.currentData() == "camilladsp"
+        self.cam_row.setVisible(cam)
+        if not cam:
+            self.cam_note.setText("")
+            return
+        from roomcorr_camilla import binary_version, find_binary
+        b = find_binary(self.cam_bin.text().strip())
+        if b is None:
+            self.cam_note.setText("找不到 camilladsp：下載 macOS 版解壓縮到 ~/camilladsp/，或按「選擇…」指定。")
+            return
+        try:
+            ver = binary_version(b)[2]
+        except Exception as e:  # noqa: BLE001
+            self.cam_note.setText(str(e))
+            return
+        self.cam_note.setText(f"使用 {b}（{ver}）。播放時音量表不會動（由 CamillaDSP 處理）；"
+                              f"切換模式、Bypass、左右音量都會即時套用。")
 
     def rescan(self):
         w = self.win
@@ -152,7 +201,9 @@ class AudioDialog(QDialog):
     def apply(self):
         a = self.win.acfg
         a.update({"in": self.cb_in.currentText(), "out": self.cb_out.currentText(), "rate": self.cb_rate.currentData(),
-                  "block": self.cb_block.currentData(), "match": self.match.isChecked(), "trim": self.trim.value()})
+                  "block": self.cb_block.currentData(), "match": self.match.isChecked(), "trim": self.trim.value(),
+                  "engine": self.cb_engine.currentData(), "camilla_bin": self.cam_bin.text().strip()})
+        self.win.set_engine_kind()
         self.win.engine.level_match = a["match"]
         self.win.engine.gain_db = a["trim"] / 10
         self.win.engine.ch_gain_db = [a.get("trim_l", 0) / 10, a.get("trim_r", 0) / 10]
@@ -557,6 +608,7 @@ class MainWindow(QMainWindow):
                 self.session = Session(os.path.join(SESS_DIR, last))
             except Exception as e:  # noqa: BLE001
                 print("ignoring unreadable session", last, e)
+        self.set_engine_kind()                   # added: built-in (default) or CamillaDSP playback
         self.engine.level_match = self.acfg["match"]
         self.engine.gain_db = self.acfg["trim"] / 10
         self.engine.ch_gain_db = [self.acfg.get("trim_l", 0) / 10, self.acfg.get("trim_r", 0) / 10]
@@ -717,7 +769,7 @@ class MainWindow(QMainWindow):
         saved = json.loads(c.value("acfg", "{}") or "{}")
         a_in = saved.get("in") or first([n for _, n in ins], ("blackhole",)) or (ins[0][1] if ins else "")
         a_out = saved.get("out") or next((n for n in self.out_devices), "")
-        self.acfg = dict(rate=48000, block=1024, trim=0, match=True, trim_l=0, trim_r=0)
+        self.acfg = dict(rate=48000, block=1024, trim=0, match=True, trim_l=0, trim_r=0, engine="builtin", camilla_bin="")
         self.acfg.update(saved)
         self.acfg.update({"in": a_in, "out": a_out})
         saved = json.loads(c.value("mcfg", "{}") or "{}")
@@ -823,6 +875,25 @@ class MainWindow(QMainWindow):
         self.a_toggle.setText("校正 關閉" if self.enabled else "校正 開啟")
         for sid, a in self.slot_actions.items():
             a.setChecked(sid == self.slot)
+
+    def set_engine_kind(self):
+        """Use the playback engine chosen in the audio settings: built-in Python convolver (default, the original)
+        or CamillaDSP.  Switching stops the running engine; start it again from 「輸出裝置」."""
+        want = self.acfg.get("engine", "builtin")
+        cur = getattr(self.engine, "kind", "builtin")
+        if want == cur:
+            if cur == "camilladsp":
+                self.engine.binary = self.acfg.get("camilla_bin", "")
+            return
+        self.engine.stop()
+        if want == "camilladsp":
+            from roomcorr_camilla import CamillaEngine
+            self.engine = CamillaEngine(self.acfg.get("camilla_bin", ""))
+        else:
+            self.engine = Engine()
+        self.engine.level_match = self.acfg["match"]
+        self.engine.gain_db = self.acfg["trim"] / 10
+        self.engine.ch_gain_db = [self.acfg.get("trim_l", 0) / 10, self.acfg.get("trim_r", 0) / 10]
 
     def set_balance(self, left_db, right_db):
         """Left / right speaker level (dB, 0 = unchanged); takes effect at once and is remembered."""
