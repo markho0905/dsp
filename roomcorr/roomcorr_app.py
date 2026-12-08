@@ -24,8 +24,8 @@ import roomcorr_dsp as D
 from roomcorr_engine import Engine, Profile
 from roomcorr_measure import (Session, kinds_for, level_check, list_sessions, run_sweep, safe_name, tasks_for,
                               positions_for, unique_dir)
-from roomcorr_pages import (AnalysisPage, BassPage, ExportPage, FilterPage, MeasurePage, TargetPage, kind_name,
-                            pos_name)
+from roomcorr_pages import (AnalysisPage, BassPage, ExportPage, FilterPage, LabeledSlider, MeasurePage, TargetPage,
+                            kind_name, pos_name)
 from roomcorr_paths import APP_DIR, LOG_FILE, PROFILE_DIR, SESS_DIR
 from roomcorr_tabs import FirToolTab, Worker
 from roomcorr_theme import (BG, COBALT, MUTED, STYLE, CapsuleToggle, DeviceCard, GradientButton, NavButton, Segmented, nav_icon,
@@ -109,6 +109,23 @@ class AudioDialog(QDialog):
         f.addRow("緩衝", self.cb_block)
         f.addRow("", self.match)
         f.addRow("輸出微調", row)
+        # added: left / right speaker level, the same setting as the card on the Export page (kept in sync)
+        self.bal = []
+        brow = QHBoxLayout()
+        brow.setContentsMargins(0, 0, 0, 0)
+        for key, text in (("trim_l", "左喇叭"), ("trim_r", "右喇叭")):
+            sl = LabeledSlider(text, -20.0, 6.0, a.get(key, 0) / 10, step=0.1)
+            sl.valueChanged.connect(self.on_balance)
+            self.bal.append(sl)
+            brow.addWidget(sl, 1)
+        b0 = QPushButton("歸零")
+        b0.clicked.connect(self.reset_balance)
+        brow.addWidget(b0, 0, Qt.AlignBottom)
+        bw = QWidget()
+        bw.setLayout(brow)
+        f.addRow("左右喇叭音量", bw)
+        win.balanceChanged.connect(self.sync_balance)
+        self.finished.connect(lambda _r: win.balanceChanged.disconnect(self.sync_balance))
         # added: playback engine (built-in = original)
         self.cb_engine = QComboBox()
         self.cb_engine.addItem("內建（Python）", "builtin")
@@ -126,6 +143,7 @@ class AudioDialog(QDialog):
         self.cam_row.setLayout(rc)
         rc.setContentsMargins(0, 0, 0, 0)
         f.addRow("CamillaDSP 位置", self.cam_row)
+        self.cam_label = f.labelForField(self.cam_row)
         self.cam_note = QLabel("")
         self.cam_note.setWordWrap(True)
         self.cam_note.setStyleSheet("color:#55617A;font-size:11px;")
@@ -152,6 +170,19 @@ class AudioDialog(QDialog):
         self.tm.start(60)
         self.refresh()
 
+    def on_balance(self, _v=None):
+        self.win.set_balance(self.bal[0].value(), self.bal[1].value())
+
+    def reset_balance(self):
+        for sl in self.bal:
+            sl.set(0.0)
+        self.on_balance()
+
+    def sync_balance(self):
+        a = self.win.acfg
+        for sl, key in zip(self.bal, ("trim_l", "trim_r")):
+            sl.set(a.get(key, 0) / 10)
+
     def choose_camilla(self):
         p, _ = QFileDialog.getOpenFileName(self, "選擇 camilladsp 程式", os.path.expanduser("~"))
         if p:
@@ -161,6 +192,8 @@ class AudioDialog(QDialog):
     def engine_note(self):
         cam = self.cb_engine.currentData() == "camilladsp"
         self.cam_row.setVisible(cam)
+        if self.cam_label is not None:
+            self.cam_label.setVisible(cam)
         if not cam:
             self.cam_note.setText("")
             return
@@ -524,6 +557,7 @@ class MainWindow(QMainWindow):
     analysisChanged = Signal()
     designChanged = Signal()
     settingsChanged = Signal()
+    balanceChanged = Signal()          # added: left / right speaker level changed (any window)
 
     def __init__(self):
         super().__init__()
@@ -900,6 +934,7 @@ class MainWindow(QMainWindow):
         self.acfg["trim_l"], self.acfg["trim_r"] = int(round(left_db * 10)), int(round(right_db * 10))
         self.engine.ch_gain_db = [self.acfg["trim_l"] / 10, self.acfg["trim_r"] / 10]
         self.save_cfg()
+        self.balanceChanged.emit()
 
     def update_device_card(self):
         self.device_card.name.setText(self.acfg["out"] or "（未選擇）")

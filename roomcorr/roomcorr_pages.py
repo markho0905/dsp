@@ -954,6 +954,7 @@ class ExportPage(QWidget):
         c.v.addLayout(row)
         root.addWidget(c, 0)
         self._bal_text()
+        win.balanceChanged.connect(self.sync_balance)
         root.addStretch(1)
         win.settingsChanged.connect(self.sync)
         win.stateChanged.connect(self.sync)
@@ -970,6 +971,12 @@ class ExportPage(QWidget):
         for sl in self.bal:
             sl.set(0.0)
         self.on_balance()
+
+    def sync_balance(self):
+        """Follow a change made elsewhere (the audio settings dialog)."""
+        for sl, key in zip(self.bal, ("trim_l", "trim_r")):
+            sl.set(self.win.acfg.get(key, 0) / 10)
+        self._bal_text()
 
     def _bal_text(self):
         l, r = self.bal[0].value(), self.bal[1].value()
