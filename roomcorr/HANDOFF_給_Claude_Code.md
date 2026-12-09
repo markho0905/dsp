@@ -255,3 +255,10 @@
   CamillaDSP 會附上 camilladsp.log 最後一行 ERROR。按紅色按鈕會 `start_audio()`。刻意停止時 handle 是 None，不會警告。
   背景：DAC 斷線後 CamillaDSP 結束（"Playback device is no longer alive"），使用者不知道聲音沒經過校正。
 - 測試：`tests/test_status_notes.py`（子行程跑 `tests/status_notes_check.py`，隔離 HOME）。
+
+### 進階設定的 MIMO 開關
+- 「MIMO 支援喇叭」卡片加上「使用 MIMO 聯合校正」勾選框（`AdvancedDialog.mimo_on`），寫回同一個 `mimo` 設定，和濾波器頁的
+  ToggleBanner 連動（settingsChanged → FilterPage.sync）。子選項不因關閉而變灰（保持原本隨時可調）。
+- MIMO 打開且支援強度 0％ 時顯示提示（強度 0 等於沒有 MIMO；使用者「標準」曾把強度設成 0 想關掉 MIMO）。
+- 不動對話框按「完成」設定不變（測試在 `tests/status_notes_check.py`）。已知原本就有的小問題：`env_width` 欄位只有 2 位小數，
+  1/6 會被存成 0.17（平滑包絡預設關閉，未修改）。
