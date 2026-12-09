@@ -488,6 +488,9 @@ class AdvancedDialog(QDialog):
         self.g_soft.setChecked(bool(s.get("guard_soft", False)))
         self.g_conf = QCheckBox("各位置不一致的頻段減少修正")
         self.g_conf.setChecked(bool(s.get("guard_confidence", False)))
+        self.g_thd = QCheckBox("失真高的頻段減少提升")                     # added: distortion guard
+        self.g_thd.setChecked(bool(s.get("guard_thd", False)))
+        self.g_thd_pct = dsp(0.5, 20, s.get("guard_thd_pct", 3.0), " %", 0.5)
         c = card("保護機制", "選用，預設全部關閉；關閉時濾波器和原本完全相同。")
         row(c, self.g_pre, help_text="可聽的預振鈴超過上限時，縮小相位修正（依各頻段的聽覺遮蔽時間判斷）。")
         r1 = row(c, self.g_pre_db, "預振鈴上限", "建議 −30 dB；越低越嚴格。", sub=True)
@@ -505,6 +508,10 @@ class AdvancedDialog(QDialog):
         follow(self.g_slope_on, [r])
         row(c, self.g_soft, help_text="接近最大提升／衰減時平順收斂，不會突然被截平。")
         row(c, self.g_conf, help_text="各量測位置差異大的頻段減少修正，避免只對一個點好、其他位置變差。")
+        row(c, self.g_thd, help_text="用 REW 量到的失真（THD）：失真越高提升越少，超過上限的頻段不提升，"
+                                     "避免把喇叭推到更失真。需要從「匯入 REW…」匯入的測量（REW 有失真資料）。")
+        r = row(c, self.g_thd_pct, "失真上限", "THD 到這個值就不再提升，一半以下照常提升；建議 3%。", sub=True)
+        follow(self.g_thd, [r])
         # ---- added features (defaults keep the original behaviour)
         self.strength = QComboBox()
         for k in ("原本", "輕", "中", "強"):
@@ -630,6 +637,7 @@ class AdvancedDialog(QDialog):
                                   guard_bass_hz=self.g_bass_hz.value(), guard_slope_on=self.g_slope_on.isChecked(),
                                   guard_slope=self.g_slope.value(), guard_soft=self.g_soft.isChecked(),
                                   guard_confidence=self.g_conf.isChecked(),
+                                  guard_thd=self.g_thd.isChecked(), guard_thd_pct=self.g_thd_pct.value(),
                                   strength=self.strength.currentText(), ep_window=self.epw.isChecked(),
                                   ep_cycles=self.epc.value(), ep_tmax_ms=self.ept.value(), fd_trunc=self.fdt.isChecked(),
                                   fd_pre_cycles=self.fdpre.value(), fd_post_cycles=self.fdpost.value(),
@@ -1521,10 +1529,15 @@ class MainWindow(QMainWindow):
         cmp = bool(self.mcfg.get("mic_minphase", False))
         if s.meta.get("cal_applied"):            # added: REW import whose data REW already calibrated
             cal = None
-        wts = s.meta.get("weights")              # added: per-measurement weights (REW import); absent = equal
-        if wts:
+        extra = {}                               # added (REW import): per-measurement weights, measured THD
+        if s.meta.get("weights"):
+            extra["weights"] = s.meta["weights"]
+        if s.meta.get("distortion"):
+            import roomcorr_rew as RW
+            extra["distortion"] = RW.combine_distortion(s.meta)
+        if extra:
             self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog, cal_minphase=cmp,
-                                                          weights=wts))
+                                                          **extra))
         else:
             self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog, cal_minphase=cmp))
         self.aworker.progress.connect(self.status)

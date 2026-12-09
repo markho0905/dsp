@@ -223,3 +223,9 @@
 - 實機（2026-12-09）：使用者 REW 5.40 beta 裡兩筆（L/R 1124bypass）讀取→分析→設計 0.8 秒，左右到達差 0.17 ms 與 REW 記錄一致。
 - 量測矩陣只顯示設定的位置數；匯入超過的位置仍全部參與分析。
 - 測試：`python -m pytest -q tests/test_rew_import.py`（含假的 REW API 伺服器）。
+- **失真保護**（2026-12-09，進階設定 → 保護機制「失真高的頻段減少提升」guard_thd，上限 guard_thd_pct 預設 3%，預設關閉）：
+  匯入 REW 時一併讀 `GET /measurements/{id}/distortion`（THD vs 頻率，欄位 Freq/THD (%)/H2…），存在 session.json 的
+  distortion（每個 kind+pos 一條）；run_analysis 用 roomcorr_rew.combine_distortion 依比重平均成每喇叭一條 → Analysis(distortion=…)。
+  design_filter 的 shape() 在 guard_thd 開啟時把提升上限換成 roomcorr_guard.thd_boost_cap：THD ≤ 上限一半＝原本的最大提升，
+  ≥ 上限＝不提升，中間線性（對數頻率內插，量測範圍外沿用端點值）。報告列「失真保護：x–y Hz 減少提升」。
+  關閉或沒有失真資料時與原本逐位元相同；左右共用的音量餘量可能讓另一聲道整體縮放（形狀不變）。

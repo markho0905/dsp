@@ -79,6 +79,11 @@ class _FakeRew(BaseHTTPRequestHandler):
             x = v["ir"] if "normalised=false" in self.path else v["ir"] / np.abs(v["ir"]).max()
             body = dict(unit="percent", startTime=v["t0"], sampleInterval=1 / FS, sampleRate=FS,
                         data=base64.b64encode(x.astype(">f4").tobytes()).decode())
+        elif self.path.startswith("/measurements/") and self.path.endswith("/distortion"):
+            body = dict(measurement="x", type="THD vs frequency with stimulus sine sweep",
+                        columnHeaders=["Freq (Hz)", "Fundamental (dB)", "THD (%)", "H2 (%)"],
+                        data=[[20.0, 70.0, 12.0, 4.0], [40.0, 75.0, 1.0, 0.5], [80.0, 80.0, 0.3, 0.1],
+                              [1000.0, 80.0, 0.2, 0.1]])
         else:
             self.send_response(404)
             self.end_headers()
@@ -195,3 +200,56 @@ def test_weights_stored_and_resampled(tmp_path, room):
     assert s.meta["weights"] == {"L": {"1": 2.0, "2": 0.5}, "R": {"1": 1.0}} and s.meta["cal_applied"] is False
     meas, _, fs = s.load()
     assert fs == FS and len(meas["R"][1]) == len(meas["L"][1])
+
+
+def test_distortion_parse_and_combine(fake_rew):
+    thd = RW.api_distortion("1", fake_rew)
+    assert thd == [(20.0, 12.0), (40.0, 1.0), (80.0, 0.3), (1000.0, 0.2)]
+    assert RW.api_distortion("1", "http://127.0.0.1:9") is None
+    assert RW.parse_distortion({"columnHeaders": ["Freq"], "data": [[1, 2]]}) is None
+    meta = {"distortion": {"L1": [(20, 10.0), (100, 1.0)], "L2": [(20, 2.0), (100, 1.0)], "R1": [(50, 4.0)]},
+            "weights": {"L": {"1": 3.0, "2": 1.0}}}
+    c = RW.combine_distortion(meta)
+    assert dict(c["L"])[20.0] == pytest.approx((3 * 10 + 2) / 4) and dict(c["R"]) == {50.0: 4.0}
+    assert RW.combine_distortion({}) == {}
+
+
+def test_thd_boost_cap():
+    import roomcorr_guard as G
+    f = np.array([10.0, 20.0, 35.0, 40.0, 100.0, 5000.0])
+    cap = G.thd_boost_cap(f, [(20, 6.0), (40, 1.5), (100, 0.5)], 6.0, 3.0)
+    assert cap[0] == 0.0 and cap[1] == 0.0                 # >= limit (end value held below 20 Hz): no boost
+    assert cap[3] == 6.0 and cap[4] == 6.0 and cap[5] == 6.0   # <= half the limit: full boost
+    assert 0.0 < cap[2] < 6.0                              # in between: partial
+
+
+def test_distortion_guard_design(room):
+    meas = {c: dict(room[c]) for c in "LR"}
+    st = A.slot_settings("std")
+    off = A.params_from_settings(st)
+    on = A.params_from_settings(dict(st, guard_thd=True, guard_thd_pct=3.0))
+    assert off.guard_thd is False and on.guard_thd is True
+    base = A.Analysis(meas, {}, FS)
+    dist = {"L": [(20.0, 20.0), (60.0, 20.0), (90.0, 0.2), (20000.0, 0.2)], "R": [(20.0, 0.2), (20000.0, 0.2)]}
+    an = A.Analysis(meas, {}, FS, distortion=dist)
+    # guard off: distortion data changes nothing
+    for c in "LR":
+        assert np.array_equal(base.design(off).h[c], an.design(off).h[c])
+    # guard on: no boost where L distorts (below ~60 Hz); R (low THD everywhere) unchanged
+    d_on, d_off = an.design(on), an.design(off)
+    # R's shape is unchanged; only the common headroom gain (shared by L and R) may move
+    k = float(np.dot(d_on.h["R"], d_off.h["R"]) / np.dot(d_off.h["R"], d_off.h["R"]))
+    assert np.allclose(d_on.h["R"], k * d_off.h["R"], rtol=0, atol=1e-9 * np.abs(d_off.h["R"]).max())
+    g = d_on.info["L"]["guard"]
+    assert g["thd_lo"] < 30 and 55 < g["thd_hi"] < 95 and g["thd_zero"] > 0.3
+    from scipy.fft import rfft, rfftfreq
+    n = 1 << 16
+    fr = rfftfreq(n, 1 / FS)
+    sel = (fr > 28) & (fr < 50)
+    mag_on = 20 * np.log10(np.abs(rfft(d_on.h["L"], n))[sel])
+    mag_off = 20 * np.log10(np.abs(rfft(d_off.h["L"], n))[sel])
+    assert mag_on.max() <= mag_off.max() + 1e-6
+    txt = an.design_text(d_on)
+    assert "失真保護" in (txt if isinstance(txt, str) else "\n".join(txt))
+    t_off = an.design_text(d_off)
+    assert "失真保護" not in (t_off if isinstance(t_off, str) else "\n".join(t_off))

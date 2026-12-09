@@ -75,6 +75,54 @@ def api_ir(mid, base=DEFAULT_API):
     return x, fs, float(d.get("startTime", 0.0))
 
 
+def api_distortion(mid, base=DEFAULT_API):
+    """REW's THD vs frequency of a measurement: [(freq, thd%), ...], or None when REW has none (e.g. no sweep
+    distortion data).  Rows with a non-positive fundamental level are skipped."""
+    try:
+        d = _get(f"{base.rstrip('/')}/measurements/{mid}/distortion", timeout=15.0)
+    except RewError:
+        return None
+    return parse_distortion(d)
+
+
+def parse_distortion(d):
+    if not isinstance(d, dict) or not isinstance(d.get("data"), list):
+        return None
+    hdr = [str(h).lower() for h in d.get("columnHeaders") or []]
+    fi = next((i for i, h in enumerate(hdr) if h.startswith("freq")), 0)
+    ti = next((i for i, h in enumerate(hdr) if h.startswith("thd")), None)
+    if ti is None:
+        return None
+    out = []
+    for row in d["data"]:
+        try:
+            fq, thd = float(row[fi]), float(row[ti])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if fq > 0 and thd == thd and thd >= 0:
+            out.append((fq, thd))
+    return out or None
+
+
+def combine_distortion(meta):
+    """Per-speaker THD curve for the analysis from session.json: the (weighted) mean over the positions of each
+    speaker on the union of their frequencies.  {"L": [(f, thd), ...], "R": ...}; {} when there is none."""
+    import roomcorr_guard as G
+    dist, wts = meta.get("distortion") or {}, meta.get("weights") or {}
+    out = {}
+    for ch in ("L", "R"):
+        curves = [(k[len(ch):], v) for k, v in dist.items() if k.startswith(ch) and k[len(ch):].isdigit() and v]
+        if not curves:
+            continue
+        fq = np.unique(np.concatenate([np.asarray(v, float)[:, 0] for _, v in curves]))
+        w = np.array([float(wts.get(ch, {}).get(p, 1.0)) for p, _ in curves])
+        if w.sum() <= 0:
+            w = np.ones(len(curves))
+        thd = np.average([G.thd_at(fq, v) for _, v in curves], axis=0, weights=w)
+        out[ch] = [(float(a), float(b)) for a, b in zip(fq, thd)]
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ files
 def _read_txt(path):
     """REW 'Export impulse response as text'.  Returns (ir, fs, t0); rejects frequency-response exports."""
@@ -210,7 +258,7 @@ def place(ir, fs, t0, ir_len=1.0):
 
 def to_session(session, items, cal_applied=True, ir_len=1.0):
     """Write items into a RoomCorr Session.  items: dicts with kind ('L','R','LR','S1'..), pos (1..9), ir, fs, t0,
-    optional gain_db (level correction, e.g. REW SPL offsets), weight (share in the multi-position average; 1 =
+    optional gain_db (level correction, e.g. REW SPL offsets), thd ([(f, thd%), ...] from REW), weight (share in the multi-position average; 1 =
     normal, 0 = not imported) and title.  Returns the sample rate used.
     All items are resampled to one rate and put on one time axis, so their relative timing and level are kept."""
     items = [it for it in items if float(it.get("weight", 1.0)) > 0]
@@ -237,6 +285,9 @@ def to_session(session, items, cal_applied=True, ir_len=1.0):
             w.setdefault(it["kind"], {})[str(int(it["pos"]))] = float(it.get("weight", 1.0))
     if any(v != 1.0 for d in w.values() for v in d.values()):
         session.meta["weights"] = w                  # read by MainWindow.run_analysis -> Analysis(weights=...)
+    dist = {f"{it['kind']}{int(it['pos'])}": [list(map(float, r)) for r in it["thd"]] for it in items if it.get("thd")}
+    if dist:
+        session.meta["distortion"] = dist            # THD vs frequency from REW, for the distortion guard
     session.meta["rew_titles"] = {f"{it['kind']}{int(it['pos'])}": it.get("title", "") for it in items}
     session._save_meta()
     return fs

@@ -36,6 +36,7 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      guard_pre=False, guard_pre_db=-30.0, guard_pre_bands=False, guard_pre_self=False,
                      guard_pre_self_db=-20.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
                      guard_slope=24.0, guard_soft=False, guard_confidence=False,
+                     guard_thd=False, guard_thd_pct=3.0,
                      # ---- DRC-inspired features (all default to "off" = original behaviour)
                      strength="原本", ep_window=False, ep_cycles=4.0, ep_tmax_ms=30.0,
                      fd_trunc=False, fd_pre_cycles=6.0, fd_post_cycles=15.0,
@@ -99,7 +100,9 @@ def params_from_settings(s):
                        guard_bass=bool(s.get("guard_bass", False)), guard_bass_hz=float(s.get("guard_bass_hz", 0.0)),
                        guard_slope_on=bool(s.get("guard_slope_on", False)), guard_slope=float(s.get("guard_slope", 24.0)),
                        guard_soft=bool(s.get("guard_soft", False)),
-                       guard_confidence=bool(s.get("guard_confidence", False)), **_extra_params(s))
+                       guard_confidence=bool(s.get("guard_confidence", False)),
+                       guard_thd=bool(s.get("guard_thd", False)), guard_thd_pct=float(s.get("guard_thd_pct", 3.0)),
+                       **_extra_params(s))
 
 
 def _extra_params(s):
@@ -148,10 +151,14 @@ def rt60_band(ir, fs, fc):
 
 
 class Analysis:
-    def __init__(self, meas, both, fs, mic_cal=None, nfft=1 << 18, progress=None, cal_minphase=False, weights=None):
+    def __init__(self, meas, both, fs, mic_cal=None, nfft=1 << 18, progress=None, cal_minphase=False, weights=None,
+                 distortion=None):
         """weights (added, optional): {"L": {pos: w}, "R": {pos: w}} for the multi-position average (e.g. REW
         imports with a weight per measurement); None or missing positions = equal weights, the original behaviour."""
         self.weights = weights or None
+        # added: measured THD per speaker {"L": [(f, thd%), ...], "R": ...} (REW import); used only by the
+        # distortion guard (guard_thd) of the filter design
+        self.thd = {c: list(v) for c, v in (distortion or {}).items() if v}
         self.fs, self.nfft = fs, nfft
         self.f = rfftfreq(nfft, 1 / fs)
         self.base = make_params()
@@ -516,6 +523,8 @@ class Analysis:
             p = SimpleNamespace(**dict(vars(p), under_shift=shift, max_boost=0.0))
         for ch in "LR":
             d = data[ch]
+            if getattr(p, "guard_thd", False) and self.thd.get(ch):
+                d = dict(d, thd=self.thd[ch])        # added: distortion guard data for design_filter
             if ew:                                   # DRC-style: excess phase from a shorter window than the magnitude
                 de = self.data_for(*ew)[ch]
                 d = dict(d, Hv=de["Hv"], coh=de["coh"])
@@ -530,6 +539,8 @@ class Analysis:
                 Mf = MO.response(secs, f, fs)
                 d2 = R.prep(f, d["Hs"] * Mf[None, :], self.base, d.get("wts"))
                 d2["pos"] = d["pos"]
+                if "thd" in d:
+                    d2["thd"] = d["thd"]
                 if ew:
                     de = self.data_for(*ew)[ch]
                     d2["Hv"], d2["coh"] = de["Hv"] * Mf, de["coh"]
@@ -722,6 +733,9 @@ class Analysis:
                     parts.append(f"濾波器本身的預振鈴 {gd['pre_self_before']:.0f}→{gd['pre_self_after']:.0f} dB")
             if gd.get("bass_hz", 0) > 0:
                 parts.append(f"{gd['bass_hz']:.0f} Hz 以下只削不補")
+            if "thd_lo" in gd:
+                parts.append(f"失真保護：{gd['thd_lo']:.0f}–{gd['thd_hi']:.0f} Hz 減少提升"
+                             + (f"（其中 {gd['thd_zero'] * 100:.0f}% 不提升）" if gd.get("thd_zero", 0) > 0.01 else ""))
             if gd.get("boost_before", 0) - gd.get("boost_after", 0) > 0.3:
                 parts.append(f"最大提升 {gd['boost_before']:.1f}→{gd['boost_after']:.1f} dB")
             if gd.get("conf_used") and gd.get("conf_low", 0) > 0.01:

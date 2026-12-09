@@ -464,6 +464,9 @@ def design_filter(f, d, fs, nfft, a, common_ref):
         fg = float(getattr(a, "guard_bass_hz", 0.0) or 0.0)
         f_guard = fg if fg > 0 else G.bass_guard_freq(f, M, common_ref)
     soft = getattr(a, "guard_soft", False)
+    thd_cap = None                           # added: distortion guard (needs REW distortion data in d["thd"])
+    if getattr(a, "guard_thd", False) and d.get("thd"):
+        thd_cap = G.thd_boost_cap(f, d["thd"], a.max_boost, float(getattr(a, "guard_thd_pct", 3.0)))
 
     def shape(e):
         if w_conf is not None:
@@ -471,6 +474,8 @@ def design_filter(f, d, fs, nfft, a, common_ref):
         e = G.apply_bass_guard(e, f, f_guard)
         if soft:
             e = G.soft_limit(e, a.max_boost, cut)
+        if thd_cap is not None:
+            e = np.minimum(e, thd_cap)
         return np.clip(e, -cut, a.max_boost)
     corr = shape(err)
     bass_off = 0.0
@@ -491,6 +496,11 @@ def design_filter(f, d, fs, nfft, a, common_ref):
     guard.update(bass_hz=f_guard, conf_used=w_conf is not None,
                  conf_low=float(np.mean(w_conf[band] < 0.99)) if w_conf is not None and band.any() else 0.0,
                  boost_before=raw_boost, boost_after=float(np.max(corr[band])) if band.any() else 0.0)
+    if thd_cap is not None:
+        lim = band & (thd_cap < a.max_boost - 0.05)
+        if lim.any():
+            guard.update(thd_lo=float(f[lim].min()), thd_hi=float(f[lim].max()),
+                         thd_zero=float(np.mean(thd_cap[lim] <= 0.05)))
     mode = getattr(a, "phase_mode", "mixed")
     logm = corr / 20 * np.log(10)
     if mode == "linear":
