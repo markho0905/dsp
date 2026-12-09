@@ -144,6 +144,25 @@ def main():
     assert w.cur["mimo"] is True and RA.AdvancedDialog(w).mimo_on.isChecked()
     print("OK mimo switch")
 
+    # ---- 目標曲線「確定」 (UI lock) and MSO following the whole target curve
+    import roomcorr as R
+    tp = w.pages["target"]
+    assert not w.cur.get("target_locked") and not tp.curve.locked and tp.b_lock.text() == "確定目標曲線"
+    tp.b_lock.click()
+    assert w.cur["target_locked"] is True and tp.curve.locked and "已確定" in tp.b_lock.text()
+    assert all(not r.isEnabled() for r in tp.radios.values())
+    tp.b_lock.click()
+    assert w.cur["target_locked"] is False and not tp.curve.locked and all(r.isEnabled() for r in tp.radios.values())
+    bp = w.pages["bass"]
+    from scipy.fft import rfftfreq
+    ff = rfftfreq(1 << 12, 1 / 48000)
+    for extra in (dict(preset="低頻增強", points=None), dict(preset="自訂", points=[[20, 6], [100, 6], [300, 0]]),
+                  dict(preset="自訂", points=None, bass=4.0, knee=120.0)):
+        w.cur.update(extra)
+        assert np.allclose(bp.target_lift(ff), R.target_db(ff, RA.A.params_from_settings(w.cur)))
+        assert np.mean(bp.target_lift(ff)[(ff > 25) & (ff < 60)]) > 2, extra
+    print("OK target lock")
+
 
 if __name__ == "__main__":
     main()

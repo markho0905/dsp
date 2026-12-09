@@ -262,3 +262,15 @@
 - MIMO 打開且支援強度 0％ 時顯示提示（強度 0 等於沒有 MIMO；使用者「標準」曾把強度設成 0 想關掉 MIMO）。
 - 不動對話框按「完成」設定不變（測試在 `tests/status_notes_check.py`）。已知原本就有的小問題：`env_width` 欄位只有 2 位小數，
   1/6 會被存成 0.17（平滑包絡預設關閉，未修改）。
+
+### 所有濾波器運算都依照目標曲線（使用者明確要求，改變了舊行為）
+- 使用者回報：改目標曲線後按「自動最佳化」，目標曲線變回預設。原因：`auto_settings` 會把 bass/tilt/knee 歸零，並把
+  「平坦」或沒有拖點的「自訂」換成 `AUTO_TARGET`。使用者要求「一切濾波器的運算都要隨著目標曲線」，所以這裡**刻意改變舊行為**：
+  `auto_settings` 不再動 preset/points/bass/knee/tilt，每個候選都用使用者的目標曲線設計；報告多一行「目標曲線：沿用…」。
+  （`AUTO_TARGET` 常數保留但不再使用。fmin/fmax＝校正範圍仍由資料自動決定。）
+- 低頻控制 MSO：原本目標只看「自訂」的低頻增強滑桿（固定 50 Hz 轉折），預設組與手動拖點都被當成平的。現在
+  `BassPage.target_lift()` = `R.target_db(f, params_from_settings(cur))`，目標曲線改變時 `sync()` 會更新 `opt.tgt`。
+- 目標曲線頁「確定目標曲線」按鈕：每個模式的 `target_locked`（沒按過就沒有這個鍵）。鎖住時不能拖點、預設組與滑桿停用
+  （`CurveWidget.locked`），校正上限頻率仍可調。只影響介面與報告文字，濾波器不變。
+- 仍會限制目標的保護（使用者可自行關閉）：低頻保護 guard_bass（喇叭滾降以下不提升）、最大提升、柔性限制、保留低頻能量 keep_bass。
+- bitcheck：所有設計路徑逐位元相同，只有 auto 結果因目標不再被換掉而不同。測試 `tests/test_target_lock.py`、`status_notes_check.py`。

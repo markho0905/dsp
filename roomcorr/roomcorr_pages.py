@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QGraphicsOpacityEffect, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
                                QPushButton, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 from scipy.fft import rfftfreq
@@ -597,7 +597,16 @@ class TargetPage(QWidget):
         root.setSpacing(16)
         top = QHBoxLayout()
         top.addWidget(h_title("目標曲線", "決定想聽到的平衡"), 1)
+        # added: 「確定」 locks this slot's target: 自動最佳化 then designs for it instead of resetting it
+        self.b_lock = GradientButton("確定目標曲線")
+        self.b_lock.setMinimumWidth(200)
+        self.b_lock.clicked.connect(self.toggle_lock)
+        top.addWidget(self.b_lock, 0, Qt.AlignVCenter)
         root.addLayout(top)
+        self.lock_note = QLabel("")
+        self.lock_note.setWordWrap(True)
+        self.lock_note.setStyleSheet(f"color:{MUTED};font-size:12px;")
+        root.addWidget(self.lock_note)
         body = QHBoxLayout()
         body.setSpacing(16)
         c = Card("目標曲線", "拖曳藍點調整；雙擊空白處新增點；右鍵點刪除")
@@ -651,6 +660,9 @@ class TargetPage(QWidget):
     def on_drag(self):
         self.win.update_setting("points", [list(p) for p in self.curve.get_points()])
 
+    def toggle_lock(self):
+        self.win.update_setting("target_locked", not bool(self.win.cur.get("target_locked", False)))
+
     def sync(self):
         w = self.win
         s = w.cur
@@ -661,9 +673,25 @@ class TargetPage(QWidget):
         self.s_knee.set(s["knee"])
         self.s_tilt.set(s["tilt"])
         self.s_fmax.set(s["fmax"])
+        locked = bool(s.get("target_locked", False))
         for sl in (self.s_bass, self.s_knee, self.s_tilt):
-            sl.setEnabled(s["preset"] == "自訂")
+            sl.setEnabled(s["preset"] == "自訂" and not locked)
+        for r in self.radios.values():
+            r.setEnabled(not locked)
+            eff = r.graphicsEffect() or QGraphicsOpacityEffect(r)
+            eff.setOpacity(0.45 if locked else 1.0)
+            r.setGraphicsEffect(eff)
+        self.curve.locked = locked
+        self.b_lock.setText("🔒 已確定（按這裡解除）" if locked else "確定目標曲線")
+        self.b_lock.variant = "outline" if locked else "primary"
+        self.b_lock.update()
+        self.lock_note.setText(
+            f"已確定「{w.slot_name()}」的目標曲線：不能拖曳或切換預設，避免誤改。濾波器、自動最佳化、低頻控制都用這條曲線計算。"
+            "要修改請先按「已確定」解除。"
+            if locked else
+            "濾波器、自動最佳化、低頻控制都依照這條目標曲線計算（自動最佳化不會改動它）。調好後可按「確定目標曲線」鎖住，避免誤改。")
         self.curve.set_points(A.target_points_from(s))
+        self.curve.update()
         self.plot_measured()
 
     def plot_measured(self):
@@ -1215,7 +1243,15 @@ class BassPage(QWidget):
         s = self.win.cur
         self.t_decay.set_on(bool(s["decay"]))
         self.t_limit.set_on(bool(s["limit_boost"]))
+        if getattr(self, "opt", None) is not None and getattr(self, "fs", None):   # target changed: MSO follows it
+            f_full = rfftfreq(1 << 17, 1 / self.fs)
+            self.lift = self.target_lift(f_full)
+            self.opt.tgt = np.interp(self.opt.f, f_full, self.lift)
         self.plot()
+
+    def target_lift(self, f_full):
+        """The current slot's target curve (dB, relative) on f_full: what MSO and the sub EQ aim for."""
+        return R.target_db(f_full, A.params_from_settings(self.win.cur))
 
     def reload_if_visible(self):
         if self.mode.value() == "mso":
@@ -1253,7 +1289,7 @@ class BassPage(QWidget):
         self.subs = subs
         self.data = D.BassData(subs, fs, fmin, fmax, nfft)
         f_full = rfftfreq(nfft, 1 / fs)
-        self.lift = w.cur["bass"] / (1 + (f_full / 50.0) ** 2) if w.cur["preset"] == "自訂" else np.zeros_like(f_full)
+        self.lift = self.target_lift(f_full)   # follows the whole target curve (preset / dragged points / sliders)
         self.opt = D.BassOptimizer(self.data, fmin, fmax, target_db=(f_full, self.lift), max_delay_ms=c["max_delay"], n_allpass=2)
         self.x0 = self.opt.plain_x()
         if self.x is None or len(self.x) != len(self.x0):
