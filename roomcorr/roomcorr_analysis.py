@@ -873,10 +873,11 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     boost = float(np.interp(conservative, [0, 1], [8, 4]))
     s.update(fmin=fmin, fmax=fmax, max_boost=round(boost, 1), limit_boost=True, dip=10.0, phase="mixed",
              phase_fmax=400.0, decay=True, mimo=bool(settings.get("mimo", False)), modal=bool(settings.get("modal", False)),
-             align=align, bass=0.0, tilt=0.0,
-             knee=100.0)
-    if s.get("preset") in ("平坦", "自訂") and not s.get("points"):
-        s["preset"], s["points"] = "自訂", [list(p) for p in AUTO_TARGET]
+             align=align)
+    # 目標曲線: every candidate is designed for the user's own target (preset / dragged points / sliders) and the
+    # target is never replaced (owner request: all filter computations follow the target curve).  Earlier versions
+    # reset the sliders and swapped in AUTO_TARGET here.
+    locked = bool(settings.get("target_locked", False))
     # --- candidate search: how much to cut, how fine to follow the curve
     cuts = [9.0, 12.0, 15.0] if spread < 5 else [6.0, 9.0, 12.0]
     smooths = [1 / 6, 1 / 12] if npos >= 3 else [1 / 6, 1 / 3]
@@ -929,6 +930,7 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     lines.append(f"選定：修正 {fmin:.0f} Hz–{fmax / 1000:g} kHz，最大提升 {cand['max_boost']:g} dB，最大衰減 {cand['max_cut']:g} dB，"
                  f"平滑 1/{round(1 / cand['smooth'])} oct，位置間差異 {spread:.1f} dB"
                  + ("，啟用左右時間對齊" if align else "") + ("，高頻資料不可靠因此只修到 5 kHz" if not hf_ok else ""))
+    lines.append("目標曲線：" + ("已確定，" if locked else "") + "沿用你設定的目標曲線設計（自動最佳化不更改目標曲線）")
     if score_best is not None:
         w = score_weights(settings)
         names = dict(freq="頻率響應", decay="低頻衰減", impulse="Impulse", gd="Group Delay", coherence="左右合成")

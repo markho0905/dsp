@@ -51,6 +51,7 @@ class CurveWidget(QWidget):
         self._tip = ""
         self.m = (46, 10, 26, 32)
         self.editable = True
+        self.locked = False                # added: target shown but not draggable (目標曲線「確定」)
         self.legend = True
         self.show_target = True
         self.xmin, self.xmax = FMIN, FMAX
@@ -171,7 +172,7 @@ class CurveWidget(QWidget):
             p.drawText(int(x), int(rc.top()) + 14, label)
             x += fm.horizontalAdvance(label) + 14
         p.setPen(QColor("#33415C"))
-        p.drawText(int(x), int(rc.top()) + 14, "目標（可拖曳）")
+        p.drawText(int(x), int(rc.top()) + 14, "目標（已確定）" if self.locked else "目標（可拖曳）")
         if self._tip:
             p.setPen(QColor("#E8820C"))
             p.drawText(int(rc.right()) - 170, int(rc.top()) + 30, 165, 14, Qt.AlignRight, self._tip)
@@ -227,7 +228,7 @@ class CurveWidget(QWidget):
         return best
 
     def mousePressEvent(self, e):
-        if not self.editable:
+        if not self.editable or self.locked:
             return
         i = self._nearest(e.position())
         if e.button() == Qt.LeftButton:
@@ -239,7 +240,7 @@ class CurveWidget(QWidget):
             self.released.emit()
 
     def mouseDoubleClickEvent(self, e):
-        if not self.editable:
+        if not self.editable or self.locked:
             return
         if e.button() == Qt.LeftButton and self._nearest(e.position()) is None and self.rect().contains(e.position()):
             f = self.x2f(e.position().x())

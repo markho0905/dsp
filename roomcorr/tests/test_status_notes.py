@@ -13,4 +13,4 @@ def test_status_notes():
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     r = subprocess.run([sys.executable, os.path.join(HERE, "status_notes_check.py")], capture_output=True,
                        text=True, timeout=600, env=env)
-    assert r.returncode == 0 and "OK status notes" in r.stdout and "OK mimo switch" in r.stdout, r.stdout[-3000:] + r.stderr[-3000:]
+    assert r.returncode == 0 and "OK status notes" in r.stdout and "OK mimo switch" in r.stdout and "OK target lock" in r.stdout, r.stdout[-3000:] + r.stderr[-3000:]
