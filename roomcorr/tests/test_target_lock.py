@@ -51,3 +51,14 @@ def test_lock_changes_only_the_report(an):
     assert any("已確定" in x for x in l1) and not any("已確定" in x for x in l0)
     for c in "LR":
         assert np.array_equal(d0.h[c], d1.h[c])
+
+
+def test_auto_keeps_correction_range(an):
+    for fmin, fmax in ((20.0, 5000.0), (35.0, 12000.0), (25.0, 20000.0)):
+        s = dict(A.slot_settings("std"), fmin=fmin, fmax=fmax)
+        cand, lines, ds = A.auto_settings(an, s, 0.5)
+        assert cand["fmin"] == fmin and cand["fmax"] == fmax
+        assert any(x.startswith(f"校正範圍：沿用你的設定 {fmin:.0f} Hz") and "量測資料建議" in x for x in lines)
+        d2 = an.design(A.params_from_settings(cand))           # candidates were computed with this range
+        for c in "LR":
+            assert np.array_equal(ds.h[c], d2.h[c])

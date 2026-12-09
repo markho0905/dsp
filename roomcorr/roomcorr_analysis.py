@@ -859,6 +859,10 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
             if db[:, sel].std(axis=0).mean() > 6:
                 hf_ok = False
     fmax = 16000.0 if hf_ok else 5000.0
+    # 校正範圍: the user's own range is kept and every candidate is computed with it (owner request); the values
+    # derived from the measurement above are only reported as suggestions.
+    fmin_sug, fmax_sug = fmin, fmax
+    fmin, fmax = float(settings.get("fmin", fmin_sug)), float(settings.get("fmax", fmax_sug))
     # --- consistency between positions at LF decides how hard we may cut
     spread = []
     for d in (L, Rr):
@@ -929,7 +933,9 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
                      f"300 Hz–{fmax / 1000:g} kHz {b2:.1f} → {a2:.1f} dB")
     lines.append(f"選定：修正 {fmin:.0f} Hz–{fmax / 1000:g} kHz，最大提升 {cand['max_boost']:g} dB，最大衰減 {cand['max_cut']:g} dB，"
                  f"平滑 1/{round(1 / cand['smooth'])} oct，位置間差異 {spread:.1f} dB"
-                 + ("，啟用左右時間對齊" if align else "") + ("，高頻資料不可靠因此只修到 5 kHz" if not hf_ok else ""))
+                 + ("，啟用左右時間對齊" if align else ""))
+    lines.append(f"校正範圍：沿用你的設定 {fmin:.0f} Hz–{fmax / 1000:g} kHz（量測資料建議 {fmin_sug:.0f} Hz–{fmax_sug / 1000:g} kHz"
+                 + ("；高頻資料可能不可靠" if not hf_ok else "") + "）")
     lines.append("目標曲線：" + ("已確定，" if locked else "") + "沿用你設定的目標曲線設計（自動最佳化不更改目標曲線）")
     if score_best is not None:
         w = score_weights(settings)
