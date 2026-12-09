@@ -109,6 +109,37 @@ def main():
     w.engine = eng
     print("OK status notes")
 
+    # ---- MIMO on/off in 進階設定 (same setting as the filter page's banner)
+    import copy
+    seen = []
+    orig_um = w.update_many
+    w.update_many = lambda d: (seen.append(dict(d)), orig_um(d))
+    before = copy.deepcopy(w.cur)
+    dlg = RA.AdvancedDialog(w)
+    dlg.accept()                                    # untouched: settings stay exactly as they were
+    # env_width: pre-existing 2-decimal spin box rounds 1/6 -> 0.17 (unrelated to MIMO; option is off by default)
+    diff = {k: (before.get(k), w.cur.get(k)) for k in set(before) | set(w.cur)
+            if before.get(k) != w.cur.get(k) and k != "env_width"}
+    assert not diff, diff
+    assert seen[-1]["mimo"] is False
+    fp = w.pages["filter"]
+    dlg = RA.AdvancedDialog(w)
+    assert not dlg.mimo_on.isChecked() and dlg.mimo_warn.isHidden()
+    dlg.mimo_on.setChecked(True)
+    dlg.accept()
+    assert w.cur["mimo"] is True and fp.mimo.sw.isChecked()
+    dlg = RA.AdvancedDialog(w)
+    assert dlg.mimo_on.isChecked()
+    dlg.mimo_sup.setValue(0)
+    assert not dlg.mimo_warn.isHidden(), "strength 0 with MIMO on must warn"
+    dlg.mimo_sup.setValue(100)
+    dlg.mimo_on.setChecked(False)
+    dlg.accept()
+    assert w.cur["mimo"] is False and not fp.mimo.sw.isChecked()
+    fp.mimo.sw.click()                              # the filter page's switch still works and the dialog follows it
+    assert w.cur["mimo"] is True and RA.AdvancedDialog(w).mimo_on.isChecked()
+    print("OK mimo switch")
+
 
 if __name__ == "__main__":
     main()

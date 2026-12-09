@@ -459,11 +459,25 @@ class AdvancedDialog(QDialog):
             "濾波器在主峰之前允許的長度，需小於上面的延遲。越短前振鈴越少，但低頻相位修正越少。")
         row(c, self.head, "預留餘量", "整體先降低這麼多，避免提升的頻段削波。")
         row(c, self.align, help_text="依量測的到達時間差延遲較近的喇叭，讓左右同時到達聆聽位置。")
-        c = card("MIMO 支援喇叭", "在「濾波器」頁打開 MIMO 後才有作用：讓另一邊喇叭幫忙修正低頻。")
-        row(c, self.mimo_fmax, "支援喇叭頻率上限", "只在這個頻率以下使用另一邊喇叭幫忙（駐波範圍），建議 120–200 Hz。")
-        row(c, self.mimo_sup, "支援強度", "另一邊喇叭幫忙的程度：100％＝完整，越低越保守、越接近不用 MIMO。")
+        c = card("MIMO 支援喇叭", "讓另一邊喇叭幫忙修正低頻。開關和「濾波器」頁的 MIMO 是同一個。")
+        self.mimo_on = QCheckBox("使用 MIMO 聯合校正")          # added: on/off here too (same setting as the filter page)
+        self.mimo_on.setChecked(bool(s.get("mimo", False)))
+        row(c, self.mimo_on, help_text="打開：低頻由另一顆喇叭發出支援訊號，一起修平每個量測點。關閉：左右各自校正（原本的做法）。"
+                                       "改變後要按「匯出」才會套用到播放。")
+        row(c, self.mimo_fmax, "支援喇叭頻率上限", "只在這個頻率以下使用另一邊喇叭幫忙（駐波範圍），建議 120–200 Hz。", sub=True)
+        row(c, self.mimo_sup, "支援強度", "另一邊喇叭幫忙的程度：100％＝完整，越低越保守、越接近不用 MIMO。", sub=True)
         row(c, self.mimo_mode, "模式",
-            "空間一致：讓各量測位置的幅度更一致。餘音控制：也抵消低頻餘音（類似 Dirac ART），效果強但較不保守。")
+            "空間一致：讓各量測位置的幅度更一致。餘音控制：也抵消低頻餘音（類似 Dirac ART），效果強但較不保守。", sub=True)
+        self.mimo_warn = QLabel("支援強度是 0％：MIMO 打開也沒有效果，等於關閉。")
+        self.mimo_warn.setWordWrap(True)
+        self.mimo_warn.setStyleSheet("color:#B54708;font-size:12px;")
+        c.v.addWidget(self.mimo_warn)
+
+        def _mimo_check(*_):
+            self.mimo_warn.setVisible(self.mimo_on.isChecked() and self.mimo_sup.value() <= 0)
+        self.mimo_on.toggled.connect(_mimo_check)
+        self.mimo_sup.valueChanged.connect(_mimo_check)
+        _mimo_check()
         self.modal_t60 = dsp(0, 1.0, s.get("modal_t60", 0.0), " s", 0.05)
         self.modal_t60.setDecimals(2)
         self.modal_fmax = dsp(60, 300, s.get("modal_fmax", 200.0), " Hz", 10)
@@ -657,6 +671,7 @@ class AdvancedDialog(QDialog):
     def accept(self):
         self.win.update_many(dict(delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
                                   pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked(),
+                                  mimo=self.mimo_on.isChecked(),
                                   mimo_fmax=self.mimo_fmax.value(), mimo_support=self.mimo_sup.value() / 100.0,
                                   mimo_mode=self.mimo_mode.currentData(), modal_t60=self.modal_t60.value(),
                                   modal_fmax=self.modal_fmax.value(), guard_pre=self.g_pre.isChecked(),
