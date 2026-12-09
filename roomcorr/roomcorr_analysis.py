@@ -148,7 +148,10 @@ def rt60_band(ir, fs, fc):
 
 
 class Analysis:
-    def __init__(self, meas, both, fs, mic_cal=None, nfft=1 << 18, progress=None, cal_minphase=False):
+    def __init__(self, meas, both, fs, mic_cal=None, nfft=1 << 18, progress=None, cal_minphase=False, weights=None):
+        """weights (added, optional): {"L": {pos: w}, "R": {pos: w}} for the multi-position average (e.g. REW
+        imports with a weight per measurement); None or missing positions = equal weights, the original behaviour."""
+        self.weights = weights or None
         self.fs, self.nfft = fs, nfft
         self.f = rfftfreq(nfft, 1 / fs)
         self.base = make_params()
@@ -168,7 +171,7 @@ class Analysis:
             f, Hs = R.analyse([meas[ch][p] for p in pos], fs, nfft, self.base, self.cal)
             if self._calph is not None:
                 Hs = Hs * self._calph[None, :]
-            d = R.prep(f, Hs, self.base)
+            d = R.prep(f, Hs, self.base, self._wts(ch, pos))
             d["pos"] = pos
             self.data[ch] = d
         self.common = float(np.mean([self.data[c]["ref"] for c in "LR"]))
@@ -180,6 +183,16 @@ class Analysis:
         self._win_cache = {}
         self._center()
         self.report = self._report()
+
+    def _wts(self, ch, pos):
+        """Weights for the positions of one channel, or None (equal: the original average)."""
+        w = (self.weights or {}).get(ch)
+        if not w:
+            return None
+        v = [float(w.get(p, w.get(str(p), 1.0))) for p in pos]
+        if all(x == 1.0 for x in v) or sum(v) <= 0:
+            return None
+        return v
 
     def data_for(self, cycles, tmax):
         """Per-channel analysis data (like self.data) with another frequency-dependent window; cached."""
@@ -194,7 +207,7 @@ class Analysis:
                 f, Hs = R.analyse([self.meas[ch][q] for q in pos], self.fs, self.nfft, a, self.cal)
                 if self._calph is not None:
                     Hs = Hs * self._calph[None, :]
-                d = R.prep(f, Hs, self.base)
+                d = R.prep(f, Hs, self.base, self._wts(ch, pos))
                 d["pos"] = pos
                 out[ch] = d
             self._win_cache[key] = out
@@ -515,7 +528,7 @@ class Analysis:
                 # design the magnitude / phase correction on the response *after* modal EQ, so the two do not
                 # both cut the same peak; the final filter is the cascade of both
                 Mf = MO.response(secs, f, fs)
-                d2 = R.prep(f, d["Hs"] * Mf[None, :], self.base)
+                d2 = R.prep(f, d["Hs"] * Mf[None, :], self.base, d.get("wts"))
                 d2["pos"] = d["pos"]
                 if ew:
                     de = self.data_for(*ew)[ch]

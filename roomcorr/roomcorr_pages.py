@@ -123,6 +123,11 @@ class MeasurePage(QWidget):
             bb.clicked.connect(fn)
             srow.addWidget(bb)
             self.b_sess.append(bb)
+        self.b_rew = GradientButton("匯入 REW…", "outline")      # added: use Room EQ Wizard measurements
+        self.b_rew.setToolTip("讀取 Room EQ Wizard 裡的測量（REW 開著時直接讀，或讀 REW 匯出的脈衝響應檔），"
+                              "依每個測量的比重設計濾波器")
+        self.b_rew.clicked.connect(win.prompt_import_rew)
+        srow.addWidget(self.b_rew)
         root.addLayout(srow)
 
         body = QHBoxLayout()
@@ -266,6 +271,7 @@ class MeasurePage(QWidget):
         self.cb_sess.blockSignals(False)
         for i, bb in enumerate(self.b_sess):
             bb.setEnabled(not w.measuring and (i == 0 or w.session is not None))
+        self.b_rew.setEnabled(not w.measuring)
 
     def set_progress(self, frac, text):
         self.bar.setValue(int(frac * 100))

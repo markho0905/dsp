@@ -345,14 +345,23 @@ def analyse(irs, fs, nfft, a, cal):
     return f, Hs
 
 
-def prep(f, Hs, a):
+def prep(f, Hs, a, wts=None):
+    """wts (added, optional): one weight per position for the multi-position average; None = equal (original)."""
     w = smooth_width(f)
-    p_raw = np.mean(np.abs(Hs) ** 2, axis=0)
-    Hv = Hs.mean(axis=0)
+    if wts is None:
+        p_raw = np.mean(np.abs(Hs) ** 2, axis=0)
+        Hv = Hs.mean(axis=0)
+    else:
+        wv = np.asarray(wts, float)
+        p_raw = np.average(np.abs(Hs) ** 2, axis=0, weights=wv)
+        Hv = np.average(Hs, axis=0, weights=wv)
     coh = np.clip(oct_smooth(np.abs(Hv) ** 2 / (p_raw + TINY), 1 / 3), 0, 1)
     M = 10 * np.log10(oct_smooth(p_raw, w) + TINY)
     sel = (f >= a.ref_band[0]) & (f <= a.ref_band[1])
-    return dict(Hs=Hs, Hv=Hv, coh=coh, M=M, ref=M[sel].mean(), w=w)
+    d = dict(Hs=Hs, Hv=Hv, coh=coh, M=M, ref=M[sel].mean(), w=w)
+    if wts is not None:
+        d["wts"] = list(map(float, wts))
+    return d
 
 
 def excess_phase(f, d, fs, nfft, a):
