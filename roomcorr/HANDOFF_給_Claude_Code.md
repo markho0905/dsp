@@ -277,3 +277,10 @@
 - 校正範圍也保留（使用者要求「自動最佳化要以我的設定下去算」）：`auto_settings` 用設定裡的 fmin/fmax 計算所有候選
   （位置間差異 spread 也用使用者的 fmin），量測推導的範圍只在報告裡當建議（「校正範圍：沿用你的設定…（量測資料建議…）」）。
   自動最佳化仍會決定：最大提升、避免填深谷、相位類型／相位上限、衰減控制、左右對齊、最大衰減、平滑。
+
+### 結束程式時的當機（Fatal Python error: Aborted）
+- 症狀：結束（選單「結束」、更新腳本 pkill／SIGTERM）時若 Worker 還在計算（啟動後的分析／設計、自動最佳化），
+  Python 收尾銷毀執行中的 QThread → "QThread: Destroyed while thread is still running" → abort，記錄在 RoomCorr.log。
+- 修正：`main()` 改呼叫 `roomcorr_tabs.exit_after_quit(rc, sync=w.cfg.sync)`：事件迴圈結束後最多等 1.5 秒讓 Worker 算完；
+  仍在算就先 `QSettings.sync()`、flush，再 `os._exit(rc)` 跳過直譯器收尾。播放引擎在 aboutToQuit 已停止（CamillaDSP 也結束）。
+  沒有計算在跑時照舊 `sys.exit(rc)`。測試 `tests/test_quit.py`（子行程 `tests/quit_check.py`）。

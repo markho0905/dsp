@@ -2047,7 +2047,9 @@ def main():
     w = MainWindow()
     w.resize(1240, 880)
     w.show()
-    sys.exit(app.exec())
+    rc = app.exec()
+    from roomcorr_tabs import exit_after_quit         # added: no abort when a computation is still running at quit
+    exit_after_quit(rc, sync=w.cfg.sync)
 
 
 if __name__ == "__main__":
