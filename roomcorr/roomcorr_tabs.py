@@ -3,6 +3,7 @@ of the current correction, drawn live against the measurement and the target, wi
 import json
 import os
 import shutil
+import sys
 import traceback
 
 import numpy as np
@@ -48,6 +49,33 @@ class Worker(QThread):
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self.failed.emit(str(e))
+
+
+def exit_after_quit(rc, sync=None, wait_ms=1500):
+    """Added: leave the process after the Qt event loop has ended.  A Worker still computing at that point (e.g. a
+    design started just before 結束 / an update relaunch) made Qt abort while Python shut down ("QThread: Destroyed
+    while thread is still running" -> "Fatal Python error: Aborted" in RoomCorr.log).  Give running workers a moment
+    to finish; if they are still busy, flush (sync: e.g. QSettings.sync) and exit without the interpreter teardown.
+    The playback engine is already stopped by aboutToQuit before this runs."""
+    import time
+    deadline = time.monotonic() + wait_ms / 1000.0
+    for t in list(Worker._alive):
+        left = int(max(0.0, deadline - time.monotonic()) * 1000)
+        if t.isRunning() and left > 0:
+            t.wait(left)
+    if any(t.isRunning() for t in list(Worker._alive)):
+        try:
+            if sync is not None:
+                sync()
+        except Exception:  # noqa: BLE001
+            pass
+        for st in (sys.stdout, sys.stderr):
+            try:
+                st.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        os._exit(rc)
+    sys.exit(rc)
 
 
 def dspin(lo, hi, v, step=1.0, suf="", dec=2):
