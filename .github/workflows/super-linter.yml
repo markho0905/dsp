@@ -1,0 +1,29 @@
+name: Super-linter
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: super-linter/super-linter@v8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 只檢查有變動的檔案，避免一次噴出整個舊程式碼庫的警告
+          VALIDATE_ALL_CODEBASE: false
+          # 先只開 Python 與 YAML；vendored 的 vst3sdk 與打包輸出一律略過
+          VALIDATE_PYTHON_FLAKE8: true
+          VALIDATE_YAML: true
+          FILTER_REGEX_EXCLUDE: '(vst3sdk/|roomcorr/build/|roomcorr/dist/)'
