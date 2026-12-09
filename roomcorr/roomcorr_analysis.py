@@ -1,6 +1,8 @@
 """roomcorr_analysis.py - analyse a measurement session and (re)design filters for any target curve."""
 from types import SimpleNamespace
 
+import itertools
+
 import numpy as np
 from scipy import signal
 from scipy.fft import rfft, rfftfreq
@@ -37,6 +39,9 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      guard_pre_self_db=-20.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
                      guard_slope=24.0, guard_soft=False, guard_confidence=False,
                      guard_thd=False, guard_thd_pct=3.0,
+                     # ---- added: 自動最佳化 picks the candidate by the weighted overall score (default off)
+                     auto_score=False, auto_w_freq=30.0, auto_w_decay=25.0, auto_w_impulse=15.0, auto_w_gd=15.0,
+                     auto_w_coh=15.0,
                      # ---- DRC-inspired features (all default to "off" = original behaviour)
                      strength="原本", ep_window=False, ep_cycles=4.0, ep_tmax_ms=30.0,
                      fd_trunc=False, fd_pre_cycles=6.0, fd_post_cycles=15.0,
@@ -875,27 +880,44 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     # --- candidate search: how much to cut, how fine to follow the curve
     cuts = [9.0, 12.0, 15.0] if spread < 5 else [6.0, 9.0, 12.0]
     smooths = [1 / 6, 1 / 12] if npos >= 3 else [1 / 6, 1 / 3]
+    # added: overall-score mode also tries how far up the phase is corrected and the decay control, and judges every
+    # candidate by frequency response / low-frequency decay / impulse / group delay / L+R summation (weights)
+    use_score = bool(settings.get("auto_score", False)) and an.center is not None
+    phs, decs = ([400.0, 200.0, 0.0], [True, False]) if use_score else ([None], [None])
+    score_before, score_best = None, None
     best = None
-    k, n = 0, len(cuts) * len(smooths)
-    for cut in cuts:
-        for sm in smooths:
-            k += 1
-            if progress:
-                progress(f"自動最佳化：試算 {k}/{n}…")
-            cand = dict(s, max_cut=cut, smooth=sm)
-            ds = an.design(params_from_settings(cand))
-            cost, used = 0.0, 0.0
-            for ch in "LR":
-                r = ds.per[ch]
-                tgt = ds.tgt_rel
-                e_lo = _band_rms(f, r["after"] - tgt, fmin, 300)
-                e_hi = _band_rms(f, r["after"] - tgt, 300, fmax)
-                (_, _), (_, pos_lo) = r["stats_lo"]
-                cost += 0.6 * e_lo + 0.4 * pos_lo + 0.5 * e_hi
-                used += float(np.mean(np.abs(ds.info[ch]["corr"]))) / 10
-            cost += conservative * used
+    k, n = 0, len(cuts) * len(smooths) * len(phs) * len(decs)
+    for cut, sm, ph, dc in itertools.product(cuts, smooths, phs, decs):
+        k += 1
+        if progress:
+            progress(f"自動最佳化：試算 {k}/{n}…")
+        cand = dict(s, max_cut=cut, smooth=sm)
+        if ph is not None:
+            cand["phase_fmax"] = ph
+        if dc is not None:
+            cand["decay"] = dc
+        ds = an.design(params_from_settings(cand))
+        if use_score:
+            if score_before is None:
+                score_before = _score_metrics(an, None, ds)
+            parts = _score_parts(score_before, _score_metrics(an, ds, ds))
+            used = sum(float(np.mean(np.abs(ds.info[ch]["corr"]))) / 10 for ch in "LR")
+            cost = _score_total(parts, score_weights(settings)) + 0.1 * conservative * used
             if best is None or cost < best[0]:
-                best = (cost, cand, ds)
+                best, score_best = (cost, cand, ds), parts
+            continue
+        cost, used = 0.0, 0.0
+        for ch in "LR":
+            r = ds.per[ch]
+            tgt = ds.tgt_rel
+            e_lo = _band_rms(f, r["after"] - tgt, fmin, 300)
+            e_hi = _band_rms(f, r["after"] - tgt, 300, fmax)
+            (_, _), (_, pos_lo) = r["stats_lo"]
+            cost += 0.6 * e_lo + 0.4 * pos_lo + 0.5 * e_hi
+            used += float(np.mean(np.abs(ds.info[ch]["corr"]))) / 10
+        cost += conservative * used
+        if best is None or cost < best[0]:
+            best = (cost, cand, ds)
     cost, cand, ds = best
     base = an.design(params_from_settings(settings)) if progress else None
     for ch, nm in (("L", "左"), ("R", "右")):
@@ -907,4 +929,43 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     lines.append(f"選定：修正 {fmin:.0f} Hz–{fmax / 1000:g} kHz，最大提升 {cand['max_boost']:g} dB，最大衰減 {cand['max_cut']:g} dB，"
                  f"平滑 1/{round(1 / cand['smooth'])} oct，位置間差異 {spread:.1f} dB"
                  + ("，啟用左右時間對齊" if align else "") + ("，高頻資料不可靠因此只修到 5 kHz" if not hf_ok else ""))
+    if score_best is not None:
+        w = score_weights(settings)
+        names = dict(freq="頻率響應", decay="低頻衰減", impulse="Impulse", gd="Group Delay", coherence="左右合成")
+        tot = sum(w.values()) or 1.0
+        lines.append("綜合評分（" + "、".join(f"{names[k]} {w[k] / tot * 100:.0f}%" for k in names if w.get(k, 0) > 0)
+                     + f"）：總分 {_score_total(score_best, w):.2f}（修正前＝1，越小越好）；"
+                     + "、".join(f"{names[k]} {score_best[k]:.2f}" for k in names if k in score_best))
+        lines.append(f"綜合評分選定：相位修正到 {cand['phase_fmax']:.0f} Hz"
+                     + ("、低頻衰減控制開" if cand.get("decay") else "、低頻衰減控制關") + f"（共試算 {n} 組）")
     return cand, lines, ds
+
+
+def score_weights(settings):
+    """The overall-score weights from the settings (自動最佳化 / 綜合評分)."""
+    return dict(freq=float(settings.get("auto_w_freq", 30.0)), decay=float(settings.get("auto_w_decay", 25.0)),
+                impulse=float(settings.get("auto_w_impulse", 15.0)), gd=float(settings.get("auto_w_gd", 15.0)),
+                coherence=float(settings.get("auto_w_coh", 15.0)))
+
+
+def _score_metrics(an, ds, ref):
+    """Measured (ds None: no correction) or predicted (with ds's filters) metrics at the measurement positions,
+    as the FIR tool's evaluation table computes them: RMS deviation, decay, pre-ringing / D50, group delay, L+R."""
+    import roomcorr_firopt as FO
+    if ds is None:
+        u = np.zeros(int(ref.h["L"].shape[0]))
+        u[0] = 1.0
+        m = FO.Model(an, {"L": u, "R": u}, ref.tgt_rel, an.fs)
+    else:
+        m = FO.Model(an, ds.h, ds.tgt_rel, an.fs, hx=getattr(ds, "hx", None) or None)
+    return m.metrics([], int(ref.h["L"].shape[0]))
+
+
+def _score_parts(before, after):
+    import roomcorr_firopt as FO
+    return FO.score_parts(before, after)
+
+
+def _score_total(parts, w):
+    import roomcorr_firopt as FO
+    return FO.total_score(parts, w)

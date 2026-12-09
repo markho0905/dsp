@@ -229,3 +229,12 @@
   design_filter 的 shape() 在 guard_thd 開啟時把提升上限換成 roomcorr_guard.thd_boost_cap：THD ≤ 上限一半＝原本的最大提升，
   ≥ 上限＝不提升，中間線性（對數頻率內插，量測範圍外沿用端點值）。報告列「失真保護：x–y Hz 減少提升」。
   關閉或沒有失真資料時與原本逐位元相同；左右共用的音量餘量可能讓另一聲道整體縮放（形狀不變）。
+
+## 自動最佳化：綜合評分（2026-12-09，雲端 session）
+- 進階設定新卡片「自動最佳化（綜合評分）」：auto_score（預設關）＋比重 auto_w_freq 30／auto_w_decay 25／auto_w_impulse 15／
+  auto_w_gd 15／auto_w_coh 15（%）。開啟時 auto_settings 對每個候選（最大衰減×平滑，再加相位修正上限 400/200/0 Hz ×
+  低頻衰減控制開/關，共 36 組）用 FIR 工具同一套指標（firopt.Model.metrics：RMS 偏差、modal decay、預振鈴＋D50、
+  30–300 Hz 群延遲起伏、40–400 Hz L+R 合成）算修正後／修正前的比值（firopt.score_parts），依比重加權（total_score）選最小；
+  另加 0.1×conservative×修正量。報告多兩行（各項分數、選定的相位上限與衰減控制）。需要 an.center（同位置的 L、R）。
+- 關閉時 auto_settings 的候選、結果、文字與 main 逐位元相同（已比對）。合成房間上，原本的選擇在群延遲／合成兩項是變差的（1.26／1.25）。
+- 測試：`python -m pytest -q tests/test_auto_score.py`（約 70 秒）。
