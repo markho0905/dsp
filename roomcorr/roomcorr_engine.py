@@ -286,6 +286,7 @@ class Engine:
         return np.clip(y, -1.0, 1.0)
 
     def _callback(self, indata, outdata, frames, time, status):
+        self.cb_count = getattr(self, "cb_count", 0) + 1     # added: lets the app notice a stalled stream (DAC gone)
         if status:
             self.xruns += 1
         if frames != self.B:
