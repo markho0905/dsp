@@ -606,6 +606,8 @@ class AdvancedDialog(QDialog):
         self.envs.setChecked(bool(s.get("env_smooth", False)))
         self.envw = dsp(0.05, 1.0, s.get("env_width", 1 / 6), " oct", 0.05)
         self.envw.setDecimals(2)
+        # the box shows 2 decimals (1/6 -> 0.17): keep the stored value unless the user changes it
+        self._envw_orig, self._envw_shown = float(s.get("env_width", 1 / 6)), self.envw.value()
         row(c, self.envs, help_text="量測曲線改用貼著峰值走、跨過凹陷的包絡再設計修正：峰會被削，"
                                     "比包絡寬度窄的凹陷（通常隨位置變化）不會被補。")
         r = row(c, self.envw, "包絡寬度", "比這個寬度窄的凹陷會被跨過；建議 1/6 倍頻程（0.17）。", sub=True)
@@ -693,7 +695,8 @@ class AdvancedDialog(QDialog):
                                   auto_score=self.ascore.isChecked(), **{k: v.value() for k, v in self.aw.items()},
                                   xo_phase=self.xo.isChecked(), xo_hz=self.xohz.value(),
                                   vba=self.vba.isChecked(), vba_fc=self.vbafc.value(),
-                                  env_smooth=self.envs.isChecked(), env_width=self.envw.value(),
+                                  env_smooth=self.envs.isChecked(), env_width=(self._envw_orig if self.envw.value() == self._envw_shown
+                                             else self.envw.value()),
                                   target_under=self.tund.isChecked(), target_under_pct=self.tundp.value()))
         m = self.win.mcfg
         re_an = bool(m.get("mic_minphase", False)) != self.micmp.isChecked()

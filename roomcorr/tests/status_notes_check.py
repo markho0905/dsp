@@ -117,10 +117,14 @@ def main():
     before = copy.deepcopy(w.cur)
     dlg = RA.AdvancedDialog(w)
     dlg.accept()                                    # untouched: settings stay exactly as they were
-    # env_width: pre-existing 2-decimal spin box rounds 1/6 -> 0.17 (unrelated to MIMO; option is off by default)
-    diff = {k: (before.get(k), w.cur.get(k)) for k in set(before) | set(w.cur)
-            if before.get(k) != w.cur.get(k) and k != "env_width"}
+    diff = {k: (before.get(k), w.cur.get(k)) for k in set(before) | set(w.cur) if before.get(k) != w.cur.get(k)}
     assert not diff, diff
+    assert w.cur["env_width"] == 1 / 6                # 2-decimal box must not store 0.17 when untouched
+    dlg = RA.AdvancedDialog(w)
+    dlg.envw.setValue(0.25)                         # a real change is still saved
+    dlg.accept()
+    assert w.cur["env_width"] == 0.25
+    w.cur["env_width"] = 1 / 6
     assert seen[-1]["mimo"] is False
     fp = w.pages["filter"]
     dlg = RA.AdvancedDialog(w)
