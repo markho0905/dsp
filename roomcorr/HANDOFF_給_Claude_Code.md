@@ -244,3 +244,14 @@
   （之前平滑會帶回最多約 0.3 dB）。只在 `guard_thd` 開啟時作用；關閉時逐位元相同（bitcheck 驗證）。
 - 綜合評分：五項比重全為 0 時 `score_weights` 改用預設 30/25/15/15/15，報告多一行說明；進階設定對話框顯示紅字提示。
   測試：`test_distortion_guard_strict_after_smoothing`、`test_all_zero_weights_fall_back_to_defaults`。
+
+### 頂列狀態提示：「尚未套用」與「播放已中斷」（只顯示，不改聲音）
+- 「尚未套用」：`MainWindow.design_pending()` 把畫面上的設計 `ds.h` 和目前模式存檔的 `profiles/<slot>/L.wav、R.wav`
+  比對（容許 1e-5×峰值 的浮點誤差；有 `profile.json` 的多輸出設定檔不比對）。結果 "diff"／"none"／"preview"（試聽中）
+  → 頂列橘色按鈕，按下到匯出頁。designChanged / stateChanged / set_preview 時更新。
+  背景：使用者調了目標曲線卻聽不到差別，因為改目標只改設計，要「匯出」或「試聽」才會播放。
+- 「播放已中斷」：每 2 秒 `check_audio()`。引擎 handle 還在（CamillaEngine.proc／Engine.stream）但 `running` 為假，
+  或內建引擎約 4 秒沒有音訊 callback（`Engine.cb_count`，新增的計數器）→ 紅色按鈕＋非強制視窗＋選單列通知，
+  CamillaDSP 會附上 camilladsp.log 最後一行 ERROR。按紅色按鈕會 `start_audio()`。刻意停止時 handle 是 None，不會警告。
+  背景：DAC 斷線後 CamillaDSP 結束（"Playback device is no longer alive"），使用者不知道聲音沒經過校正。
+- 測試：`tests/test_status_notes.py`（子行程跑 `tests/status_notes_check.py`，隔離 HOME）。

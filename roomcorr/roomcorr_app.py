@@ -774,6 +774,11 @@ class MainWindow(QMainWindow):
         self.design_timer = QTimer(self)
         self.design_timer.setSingleShot(True)
         self.design_timer.timeout.connect(self.run_design)
+        self.designChanged.connect(self.update_pending_note)       # added: 「尚未套用」 note
+        self.stateChanged.connect(self.update_pending_note)
+        self.audio_watch = QTimer(self)                            # added: playback watchdog
+        self.audio_watch.timeout.connect(self.check_audio)
+        self.audio_watch.start(2000)
         self.reload_profiles()
         last = self.cfg.value("session", "")
         if last and os.path.isdir(os.path.join(SESS_DIR, last)):
@@ -799,6 +804,21 @@ class MainWindow(QMainWindow):
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(28, 14, 28, 0)
         lay.setSpacing(12)
+        # added: status notes — design not yet applied / playback stopped (display only, never changes the audio)
+        self.top_audio = QPushButton("")
+        self.top_audio.setCursor(Qt.PointingHandCursor)
+        self.top_audio.setStyleSheet("QPushButton{background:#FDECEA;color:#B42318;border:1px solid #F5C2BC;"
+                                     "border-radius:14px;padding:5px 14px;font-weight:600;}")
+        self.top_audio.clicked.connect(self._restart_audio_clicked)
+        self.top_audio.hide()
+        self.top_pending = QPushButton("")
+        self.top_pending.setCursor(Qt.PointingHandCursor)
+        self.top_pending.setStyleSheet("QPushButton{background:#FFF4E5;color:#B54708;border:1px solid #F7D9A8;"
+                                       "border-radius:14px;padding:5px 14px;font-weight:600;}")
+        self.top_pending.clicked.connect(lambda: self.goto("export"))
+        self.top_pending.hide()
+        lay.addWidget(self.top_audio)
+        lay.addWidget(self.top_pending)
         lay.addStretch(1)
         self.top_slots = Segmented([(n, k) for k, n in A.SLOTS], self.slot)
         self.top_slots.changed.connect(self.set_slot)
@@ -846,6 +866,135 @@ class MainWindow(QMainWindow):
 
     def toggle_bypass(self):
         self.set_bypass(not self.global_bypass)
+
+    # ------------------------------------------------------------ added: 「尚未套用」 note
+    def _profile_raw(self, sid):
+        """The slot's saved L/R filters as written by 匯出 ({} = nothing saved, None = multi-output, not compared)."""
+        sf = self.slot_folder(sid)
+        if os.path.exists(os.path.join(sf, "profile.json")):
+            return None
+        paths = [os.path.join(sf, f"{c}.wav") for c in "LR"]
+        if not all(os.path.exists(p) for p in paths):
+            return {}
+        key = tuple(os.path.getmtime(p) for p in paths)
+        cache = self.__dict__.setdefault("_praw_cache", {})
+        if sid in cache and cache[sid][0] == key:
+            return cache[sid][1]
+        try:
+            raw = {c: np.asarray(wavfile.read(p)[1], np.float32) for c, p in zip("LR", paths)}
+        except Exception:  # noqa: BLE001
+            return None
+        cache[sid] = (key, raw)
+        return raw
+
+    def design_pending(self):
+        """None = what plays is the current design (or can't tell); "none" = slot has no saved filter;
+        "diff" = the design on screen differs from the saved filter that is playing; "preview" = 試聽 of it."""
+        ds = getattr(self, "design_result", None)
+        if ds is None or self.analysis is None:
+            return None
+        raw = self._profile_raw(self.slot)
+        if raw is None:
+            return None
+        def same(h, r):                          # float rounding (1 ulp) is not a different filter
+            h = np.asarray(h, np.float32)
+            return h.shape == r.shape and float(np.max(np.abs(h - r))) <= 1e-5 * max(float(np.max(np.abs(r))), 1e-12)
+        if raw and all(same(ds.h[c], raw[c]) for c in "LR"):
+            return None
+        if getattr(self, "preview_prof", None) is not None:
+            return "preview"
+        return "diff" if raw else "none"
+
+    def update_pending_note(self, *_):
+        if not hasattr(self, "top_pending"):
+            return
+        st = self.design_pending()
+        if st is None:
+            self.top_pending.hide()
+            return
+        when = ""
+        try:
+            when = json.load(open(os.path.join(self.slot_folder(), "mounted.json"))).get("time", "")[5:16]
+        except Exception:  # noqa: BLE001
+            pass
+        txt = {"diff": "⚠ 設計已改變，尚未套用 — 按這裡到「匯出」",
+               "none": f"⚠「{self.slot_name()}」還沒有匯出濾波器 — 按這裡到「匯出」",
+               "preview": "試聽中：正在播放尚未匯出的設計"}[st]
+        tip = {"diff": "畫面上的設計（目標曲線、設定）和正在播放的濾波器不同。"
+                       f"喇叭播放的仍是{('「' + when + '」') if when else '上次'}匯出的濾波器；"
+                       "按「匯出」或打開匯出頁的「試聽」才聽得到新的設計。",
+               "none": "這個模式還沒有存過濾波器，開啟校正也聽不到效果。",
+               "preview": "匯出頁的「試聽」開著：聽到的是目前的設計，但還沒存檔；按「匯出」才會保留。"}[st]
+        self.top_pending.setText(txt)
+        self.top_pending.setToolTip(tip)
+        self.top_pending.show()
+
+    # ------------------------------------------------------------ added: playback watchdog (DAC gone / engine died)
+    def _engine_problem(self):
+        """None while playback is fine or intentionally stopped; else a short reason."""
+        e = self.engine
+        h = getattr(e, "proc", None) if hasattr(e, "proc") else getattr(e, "stream", None)
+        if h is None or self.measuring or self.mworker is not None:
+            self._wd_cb = None
+            return None
+        if not e.running:
+            return "stopped"
+        n = getattr(e, "cb_count", None) if hasattr(e, "stream") else None
+        if n is not None:                        # built-in engine: no audio callbacks for ~4 s = stalled device
+            prev, stall = getattr(self, "_wd_cb", None) or (None, 0)
+            stall = stall + 1 if n == prev else 0
+            self._wd_cb = (n, stall)
+            if stall >= 2:
+                return "stalled"
+        return None
+
+    def _camilla_error(self):
+        try:
+            import re
+            import roomcorr_camilla as C
+            lines = [ln for ln in open(C.LOG, errors="ignore").read().splitlines() if "ERROR" in ln]
+            if lines:
+                return re.sub(r"\x1b\[[0-9;]*m", "", lines[-1]).split("> ")[-1].strip()
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def check_audio(self):
+        prob = self._engine_problem()
+        if prob is None:
+            if getattr(self, "_wd_alerted", False):
+                self._wd_alerted = False
+                self.top_audio.hide()
+                self.update_device_card()
+            return
+        if getattr(self, "_wd_alerted", False):
+            return
+        self._wd_alerted = True
+        why = self._camilla_error() if hasattr(self.engine, "proc") else ""
+        dac = self.acfg.get("out") or "DAC"
+        msg = (f"播放已中斷：「{dac.strip()}」可能已斷線、關機或被其他程式占用，現在聽到的聲音沒有經過校正"
+               "（系統輸出是 BlackHole 時可能完全沒聲音）。" + (f"\n\nCamillaDSP：{why}" if why else "")
+               + "\n\n接好 DAC 後按上方紅色提示，或在「輸出裝置」重新啟動。")
+        self.top_audio.setText("⚠ 播放已中斷 — 按這裡重新啟動")
+        self.top_audio.setToolTip(msg)
+        self.top_audio.show()
+        self.device_card.set_status("已中斷", False)
+        try:
+            if self.tray.isVisible():
+                self.tray.showMessage("RoomCorr：播放已中斷", f"「{dac.strip()}」可能已斷線，聲音沒有經過校正。")
+        except Exception:  # noqa: BLE001
+            pass
+        box = QMessageBox(QMessageBox.Warning, "播放已中斷", msg, QMessageBox.Ok, self)
+        box.setModal(False)
+        box.show()
+        self._wd_box = box
+
+    def _restart_audio_clicked(self):
+        self._wd_alerted = False
+        self._wd_cb = None
+        self.top_audio.hide()
+        self.start_audio()
+        QTimer.singleShot(2500, self.check_audio)
 
     # ------------------------------------------------------------ sidebar
     def _build_sidebar(self):
@@ -1162,6 +1311,7 @@ class MainWindow(QMainWindow):
         if not on or ds is None:
             self.preview_prof, self.preview_bypass = None, False
             self.apply_selection()
+            self.update_pending_note()
             return
         fs = self.audio_rate()
         self.preview_prof = None if bypass else self.design_profile(ds, an.fs, fs, "預覽")
@@ -1170,6 +1320,7 @@ class MainWindow(QMainWindow):
             self.start_audio()
         self.engine.select(self.preview_prof)
         self.update_tray()
+        self.update_pending_note()
 
     def set_bypass(self, on):
         """One-click bypass of whatever is playing (saved correction, unsaved preview or FIR-tool audition)."""
