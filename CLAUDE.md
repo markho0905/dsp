@@ -8,6 +8,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Standing rule: never change existing behaviour — only add.** Every new feature is an option that defaults off,
   and with it off the output (filters, configs, settings written back) must stay bit-identical to before.
   If a new feature conflicts with an old one, keep the old one. Verify "option off ⇒ unchanged" in tests.
+- Exception: when the owner explicitly asks to change an existing behaviour, do it, say so plainly in the PR, and log it
+  in HANDOFF. Done so far: all filter computations follow the user's target curve — `auto_settings` keeps the target
+  (preset / dragged points / sliders) and the correction range `fmin`/`fmax` (measured values only appear as
+  suggestions in its report), and MSO aims at the full target curve (`BassPage.target_lift`).
 - Build general-purpose features; don't tune the algorithms to the owner's particular room — report data instead.
 - The owner's PRs are auto-merged (standing authorisation); the Mac picks up `main` via the updater / launchers below.
 - `roomcorr/HANDOFF_給_Claude_Code.md` is the detailed running log of design decisions, algorithm notes and past
@@ -40,7 +44,14 @@ bash Install_RoomCorr.command                    # create .venv + PyInstaller bu
   (they skip otherwise).
 - Offline GUI work: `QT_QPA_PLATFORM=offscreen`; patch `MainWindow.start_audio` to a no-op and `w.save_cfg` to avoid
   touching real devices/settings, then `widget.grab().save(...)` to inspect. Without PortAudio (Linux containers)
-  `sounddevice` fails to import, so the full app can't start there.
+  `sounddevice` fails to import; `mimo_gui_check.py` and `tests/status_notes_check.py` stub it so MainWindow still builds.
+- GUI tests run the window in a subprocess with an isolated `HOME` (set before importing `roomcorr_paths`):
+  `tests/test_status_notes.py` → `status_notes_check.py`, `tests/test_quit.py` → `quit_check.py`. Avoid flows that open a
+  modal `QMessageBox` (e.g. `export_current()` without `quiet=True`, the end of `auto_optimize`) — offscreen they block.
+- "Option off ⇒ unchanged" check: extract `origin/main` with `git archive origin/main roomcorr | tar -x -C <tmp>`, run the
+  same script (designs for `std`/`night` × plain/MIMO/modal, `Analysis` M, `auto_settings`) against each tree with
+  `python3 -I` and only that tree on `sys.path`, and compare arrays with `np.array_equal`. Without `-I` / a clean
+  `sys.path` both runs silently import the working tree.
 
 ## Architecture (big picture)
 
@@ -67,14 +78,26 @@ bash Install_RoomCorr.command                    # create .venv + PyInstaller bu
   audio/output device and 進階設定, export, `main()`), `roomcorr_pages.py` (the six pages), `roomcorr_tabs.py`
   (FIR tool + `Worker` QThread), `roomcorr_widgets.py` (plots), `roomcorr_theme.py` (colours `BG` etc., `Card`, toggles).
   Global key **B** toggles bypass via `MainWindow.eventFilter` on ShortcutOverride.
+- What plays is the current slot's **saved profile** (`profiles/<slot>/L.wav, R.wav, settings.json, mounted.json`).
+  Changing the target or any setting only re-runs `design()` for the screen; it becomes audible after 匯出
+  (`export_current`) or with 試聽 on the export page (`set_preview`). `design_pending()` compares the design with the saved
+  files and drives the top bar's 「尚未套用」 note; `check_audio()` (2 s timer) warns when the engine died (DAC gone).
+  `target_locked` (目標曲線「確定」) only locks the target page's editing.
+- Long computations run in `roomcorr_tabs.Worker` (QThread, kept alive in `Worker._alive`). `main()` ends with
+  `exit_after_quit()`: a thread still running at quit would otherwise make Qt abort the process.
 - Persistent state: app data under `roomcorr_paths.APP_DIR` (`~/Library/Application Support/RoomCorr`: sessions,
-  profiles/<slot>, camilladsp/); settings in QSettings (`acfg` JSON); crash/start log `~/Library/Logs/RoomCorr.log`.
+  profiles/<slot>, camilladsp/); crash/start log `~/Library/Logs/RoomCorr.log`. Settings are QSettings domain
+  `com.roomcorr.RoomCorr` with JSON-string keys (`acfg` incl. `engine` = `builtin`|`camilladsp`, `slot_settings` =
+  per-slot `std`/`night`/`movie` settings, `mcfg`, `bass_cfg`, `export_cfg`). The app writes them on every change, not at
+  quit: to edit them on the Mac, quit RoomCorr first, `defaults write com.roomcorr.RoomCorr <key> -string '<json>'`,
+  then reopen.
 
 ## Mac launch / update scripts (`roomcorr/*.command`, `roomcorr_autoupdate.sh`)
 
 - `更新並開啟_RoomCorr.command` (pull + reopen), `安裝自動更新.command` / `移除自動更新.command` (LaunchAgent
   `com.roomcorr.autoupdate`, every 5 min, fast-forward only), `建立桌面捷徑.command` (Desktop `RoomCorr.app`).
 - On the owner's Mac the app process shows as `.../MacOS/Python roomcorr_app.py` (capital P): match it with
-  `pgrep -if` / `pkill -if`.
+  `pgrep -if` / `pkill -if`. After a merge (project at `~/Desktop/dsp`):
+  `git pull --ff-only origin main`, `pkill -if "python[^ ]* .*roomcorr_app\.py"`, `open ~/Desktop/RoomCorr.app`.
 - The owner also has separate CamillaDSP tools (CamillaDSPSwitchLR, `~/camilladsp/*.command`); never launch or
   configure those from RoomCorr — two engines feeding the DAC cause echo / "settings do nothing".
