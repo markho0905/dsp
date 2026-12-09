@@ -282,3 +282,21 @@ def limit_preringing_bands(build, margins, active, bands=PRE_BANDS, ladder=SCALE
             if ok(mt):
                 level, h, m, improved = trial, ht, mt, True
     return h, scales(level), m0, m
+
+
+# ------------------------------------------------------------------ added: distortion guard (REW THD data)
+def thd_at(f, curve):
+    """THD (%) of a [(freq, thd%), ...] curve on the frequencies f: log-frequency interpolation, end values held."""
+    c = np.asarray(sorted((float(a), float(b)) for a, b in curve if a > 0 and b == b), float)
+    if not len(c):
+        return np.zeros_like(np.asarray(f, float))
+    lf = np.log(np.maximum(np.asarray(f, float), 1e-3))
+    return np.interp(lf, np.log(c[:, 0]), c[:, 1])
+
+
+def thd_boost_cap(f, curve, max_boost, thr_pct):
+    """Per-frequency boost limit from measured distortion: the full max_boost where THD <= thr/2, no boost where
+    THD >= thr, linear in between (boosting a speaker where it already distorts makes the distortion louder)."""
+    thd = thd_at(f, curve)
+    thr = max(float(thr_pct), 1e-6)
+    return float(max_boost) * np.clip((thr - thd) / (0.5 * thr), 0.0, 1.0)

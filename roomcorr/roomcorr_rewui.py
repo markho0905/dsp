@@ -209,11 +209,12 @@ class RewImportDialog(QDialog):
                 if r["src"][0] == "api":
                     ir, fs, t0 = RW.api_ir(r["src"][1], r["src"][2])
                     gain = float(r["spl"]) - float(ref_spl)        # keep REW's SPL calibration relative
+                    thd = RW.api_distortion(r["src"][1], r["src"][2])   # for the distortion guard (optional)
                 else:
                     _, ir, fs, t0 = r["src"]
-                    gain = 0.0
+                    gain, thd = 0.0, None
                 items.append(dict(kind=r["kind"].currentData(), pos=int(r["pos"].value()), ir=ir, fs=fs, t0=t0,
-                                  gain_db=gain, weight=r["w"].value(), title=r["title"], snr=r["snr"]))
+                                  gain_db=gain, weight=r["w"].value(), title=r["title"], snr=r["snr"], thd=thd))
             prog.setValue(len(chosen))
             self.win.import_rew(items, self.ed_name.text(), self.cb_cal.isChecked())
         except Exception as e:  # noqa: BLE001
