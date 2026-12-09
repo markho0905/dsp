@@ -206,3 +206,20 @@
   低頻誤差 2.0/2.1→1.9/2.3 dB、輸出增益 −7.7→−2.0 dB。合成房間（位置 1–3 設計、4–5 驗證）：未量位置誤差 9.1/9.0→9.0/8.9 dB、
   輸出增益 −9.6→−3.6 dB。追峰包絡在兩組數據都沒有明顯好處（單點誤差變大是設計使然：凹陷不補），保留為選項。
 
+
+## 匯入 REW 測量（2026-12-09，雲端 session）
+- 量測頁「匯入 REW…」（roomcorr_rewui.RewImportDialog → MainWindow.import_rew → roomcorr_rew.to_session）：
+  把 Room EQ Wizard 的測量變成一般的 RoomCorr 量測資料（同樣的 .npz），之後分析／濾波器／匯出完全照原流程。
+- 來源：REW 開著時讀 API（REW「Preferences → API → Start server」，預設 http://localhost:4735）裡**全部**的測量：
+  `GET /measurements`（清單）、`GET /measurements/{id}/impulse-response?normalised=false`。資料是 Base64 的
+  **big-endian float32**；不加 normalised=false 每筆峰值都被正規化成 1（左右音量差會不見）。startTime＝第一個樣本的時間，
+  REW 的 t=0 是時間基準（Acoustic timing reference 時左右的時間差保留）；splOffsetdB 不同時以相對值補回。
+  也可讀 REW 匯出的脈衝響應 .txt（有 Sample interval／Start time）或 .wav（沒有時間資訊，視為同一時刻開始）；.mdat 讀不了。
+- 名稱自動判斷喇叭／位置（roomcorr_rew.guess/assign：L/左、R/右、L+R/雙聲道、Sub n、pos n/P n/位置 n；同一喇叭沒寫位置的依序 1、2、3…）。
+- **比重**：每個測量一個比重（0＝不匯入）。存在 session.json 的 weights；Analysis(weights=…) → R.prep(wts=…) 以加權平均合併各位置
+  （功率平均與向量平均都加權）。沒有 weights 或全部 1 → 走原本的 np.mean，濾波器逐位元相同（已比對 std/night × 一般/MIMO/模態）。
+  目前加權只作用在主要的幅度／相位設計（prep）；MIMO 聯合求解、模態偵測、FIR 工具評估仍是各位置等權。
+- session.json 的 cal_applied＝true（預設勾選「REW 量測時已套用麥克風校正檔」）時，run_analysis 不再套用 RoomCorr 的麥克風校正檔。
+- 實機（2026-12-09）：使用者 REW 5.40 beta 裡兩筆（L/R 1124bypass）讀取→分析→設計 0.8 秒，左右到達差 0.17 ms 與 REW 記錄一致。
+- 量測矩陣只顯示設定的位置數；匯入超過的位置仍全部參與分析。
+- 測試：`python -m pytest -q tests/test_rew_import.py`（含假的 REW API 伺服器）。

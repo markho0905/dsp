@@ -52,6 +52,10 @@ bash Install_RoomCorr.command                    # create .venv + PyInstaller bu
   `block_response`/`chain_response`/`chain_fir`, MSO / bass-control optimisation, bass-management assembly.
 - `roomcorr_firopt.py` — FIR tool prediction model (`Model`), one-click `optimise` / `optimise_auto` (boundary search,
   weighted score), `metrics_table`.
+- `roomcorr_rew.py` / `roomcorr_rewui.py` — 「匯入 REW…」: reads all measurements from the running REW over its API
+  (port 4735, `impulse-response?normalised=false`, Base64 big-endian float32) or exported IR .txt/.wav, writes a normal
+  session with per-measurement weights (`session.json` `weights`, `cal_applied`); `Analysis(weights=...)` averages
+  positions by weight (absent = original equal average).
 - `roomcorr_tf.py` — spectrogram, waterfall (CSD), decay times, Schroeder RT, clarity, ICCC.
 - Playback engines share one interface (`configure / prepare / forget / select / start / stop / running / gain_db /
   ch_gain_db / level_match / bypass_gain_db`):

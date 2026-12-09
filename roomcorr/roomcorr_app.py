@@ -1360,6 +1360,35 @@ class MainWindow(QMainWindow):
         self.measureChanged.emit()
         self.status(f"已另存為「{self.session.name}」")
 
+    # ---- added: measurements made in Room EQ Wizard
+    def prompt_import_rew(self):
+        if self.measuring:
+            return
+        from roomcorr_rewui import RewImportDialog
+        RewImportDialog(self).exec()
+
+    def import_rew(self, items, name, cal_applied):
+        """Create a new session from REW impulse responses (roomcorr_rew.to_session), open it and analyse it; the
+        filter is then designed from it exactly as from RoomCorr's own measurements."""
+        import roomcorr_rew as RW
+        name = safe_name(name or "", "REW-" + time.strftime("%Y%m%d-%H%M%S"))
+        s = Session(unique_dir(SESS_DIR, name))
+        try:
+            fs = RW.to_session(s, items, cal_applied=cal_applied)
+        except Exception:
+            import shutil
+            shutil.rmtree(s.root, ignore_errors=True)
+            raise
+        self.session = s
+        self.analysis = None
+        self.design_result = None
+        self.save_cfg()
+        self.measureChanged.emit()
+        n = len([it for it in items if float(it.get("weight", 1)) > 0])
+        self.status(f"已從 REW 匯入 {n} 個測量到「{s.name}」（{fs} Hz），分析並設計濾波器中…")
+        self.run_analysis()
+        return s
+
     def tasks(self):
         m = self.mcfg
         return tasks_for(m["nsub"], m["npos"], int(m.get("npos_main", 3)))
@@ -1490,7 +1519,14 @@ class MainWindow(QMainWindow):
         self.status("分析中…")
         cal = self.mic_cal
         cmp = bool(self.mcfg.get("mic_minphase", False))
-        self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog, cal_minphase=cmp))
+        if s.meta.get("cal_applied"):            # added: REW import whose data REW already calibrated
+            cal = None
+        wts = s.meta.get("weights")              # added: per-measurement weights (REW import); absent = equal
+        if wts:
+            self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog, cal_minphase=cmp,
+                                                          weights=wts))
+        else:
+            self.aworker = Worker(lambda prog: A.Analysis(meas, both, fs, cal, progress=prog, cal_minphase=cmp))
         self.aworker.progress.connect(self.status)
         self.aworker.done.connect(self._analysis_done)
         self.aworker.failed.connect(self._analysis_failed)
