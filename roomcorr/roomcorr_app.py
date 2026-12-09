@@ -603,6 +603,24 @@ class AdvancedDialog(QDialog):
                                     "（Acourate 的作法）。不耗餘量、不推喇叭。左右用同一個位移量，保留左右平衡。")
         r = row(c, self.tundp, "目標以下、不修正的頻段比例", "目標跨過的凹陷與喇叭自然衰減區的比例；建議 20%。", sub=True)
         follow(self.tund, [r])
+        # ---- added: 自動最佳化 chooses by the weighted overall score
+        c = card("自動最佳化（綜合評分）", "按「自動最佳化並套用」時怎麼挑濾波器；預設關閉＝原本只看頻率響應誤差。")
+        self.ascore = QCheckBox("用綜合評分挑選濾波器")
+        self.ascore.setChecked(bool(s.get("auto_score", False)))
+        row(c, self.ascore, help_text="分析量測資料（REW 匯入的也可以）的頻率響應、低頻衰減、Impulse、Group Delay、"
+                                      "左右合成，依下面的比重算總分，選最好的；也會試相位修正上限 0／200／400 Hz 與低頻衰減控制開關"
+                                      "（共 36 組，約半分鐘；需要左右喇叭在同一位置都有量測）。")
+        self.aw = {}
+        rows_w = []
+        for key, name, dflt, hlp in (("auto_w_freq", "頻率響應", 30.0, "各頻段與目標曲線的偏差（RMS）。"),
+                                     ("auto_w_decay", "低頻衰減", 25.0, "聆聽位置低頻駐波的餘音時間。"),
+                                     ("auto_w_impulse", "Impulse", 15.0, "脈衝響應：預振鈴能量與 D50（前 50 ms 能量比例）。"),
+                                     ("auto_w_gd", "Group Delay", 15.0, "30–300 Hz 群延遲的起伏。"),
+                                     ("auto_w_coh", "左右合成", 15.0, "40–400 Hz 左右喇叭一起播放時的合成一致性。")):
+            sp = dsp(0, 100, s.get(key, dflt), " %", 5)
+            self.aw[key] = sp
+            rows_w.append(row(c, sp, name, hlp, sub=True))
+        follow(self.ascore, rows_w)
         m = win.mcfg
         c = card("量測與分析", "全部模式共用；預設關閉。")
         self.micmp = QCheckBox("麥克風校正檔用最小相位版本")
@@ -646,6 +664,7 @@ class AdvancedDialog(QDialog):
                                   ap_match=self.apm.isChecked(), ap_q=self.apq.value(), ap_fmax=self.apf.value(),
                                   ap_rev=self.aprev.isChecked(), ap_pre_db=self.appre.value(),
                                   ap_same_win=self.apsame.isChecked(),
+                                  auto_score=self.ascore.isChecked(), **{k: v.value() for k, v in self.aw.items()},
                                   xo_phase=self.xo.isChecked(), xo_hz=self.xohz.value(),
                                   vba=self.vba.isChecked(), vba_fc=self.vbafc.value(),
                                   env_smooth=self.envs.isChecked(), env_width=self.envw.value(),
