@@ -936,6 +936,8 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
         lines.append("綜合評分（" + "、".join(f"{names[k]} {w[k] / tot * 100:.0f}%" for k in names if w.get(k, 0) > 0)
                      + f"）：總分 {_score_total(score_best, w):.2f}（修正前＝1，越小越好）；"
                      + "、".join(f"{names[k]} {score_best[k]:.2f}" for k in names if k in score_best))
+        if score_weights_zero(settings):
+            lines.append("綜合評分：五項比重都是 0，改用預設比重（30/25/15/15/15）")
         lines.append(f"綜合評分選定：相位修正到 {cand['phase_fmax']:.0f} Hz"
                      + ("、低頻衰減控制開" if cand.get("decay") else "、低頻衰減控制關") + f"（共試算 {n} 組）")
     return cand, lines, ds
@@ -943,9 +945,22 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
 
 def score_weights(settings):
     """The overall-score weights from the settings (自動最佳化 / 綜合評分)."""
-    return dict(freq=float(settings.get("auto_w_freq", 30.0)), decay=float(settings.get("auto_w_decay", 25.0)),
-                impulse=float(settings.get("auto_w_impulse", 15.0)), gd=float(settings.get("auto_w_gd", 15.0)),
-                coherence=float(settings.get("auto_w_coh", 15.0)))
+    w = dict(freq=float(settings.get("auto_w_freq", 30.0)), decay=float(settings.get("auto_w_decay", 25.0)),
+             impulse=float(settings.get("auto_w_impulse", 15.0)), gd=float(settings.get("auto_w_gd", 15.0)),
+             coherence=float(settings.get("auto_w_coh", 15.0)))
+    if not any(v > 0 for v in w.values()):   # all zero: nothing to score by → fall back to the defaults
+        w = dict(SCORE_DEFAULTS)
+    return w
+
+
+SCORE_DEFAULTS = dict(freq=30.0, decay=25.0, impulse=15.0, gd=15.0, coherence=15.0)
+
+
+def score_weights_zero(settings):
+    """True when the user set every overall-score weight to 0 (score_weights then uses the defaults)."""
+    return not any(float(settings.get(k, d)) > 0 for k, d in
+                   (("auto_w_freq", 30.0), ("auto_w_decay", 25.0), ("auto_w_impulse", 15.0),
+                    ("auto_w_gd", 15.0), ("auto_w_coh", 15.0)))
 
 
 def _score_metrics(an, ds, ref):

@@ -238,3 +238,9 @@
   另加 0.1×conservative×修正量。報告多兩行（各項分數、選定的相位上限與衰減控制）。需要 an.center（同位置的 L、R）。
 - 關閉時 auto_settings 的候選、結果、文字與 main 逐位元相同（已比對）。合成房間上，原本的選擇在群延遲／合成兩項是變差的（1.26／1.25）。
 - 測試：`python -m pytest -q tests/test_auto_score.py`（約 70 秒）。
+
+### 失真保護嚴格化 / 綜合評分比重全 0（verify 後的兩個修正）
+- 失真保護：`design_filter` 在 1/12 oct 平滑之後再做一次 `np.minimum(corr, thd_cap)`，THD ≥ 上限的頻段提升嚴格為 0
+  （之前平滑會帶回最多約 0.3 dB）。只在 `guard_thd` 開啟時作用；關閉時逐位元相同（bitcheck 驗證）。
+- 綜合評分：五項比重全為 0 時 `score_weights` 改用預設 30/25/15/15/15，報告多一行說明；進階設定對話框顯示紅字提示。
+  測試：`test_distortion_guard_strict_after_smoothing`、`test_all_zero_weights_fall_back_to_defaults`。
