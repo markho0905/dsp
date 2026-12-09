@@ -492,6 +492,8 @@ def design_filter(f, d, fs, nfft, a, common_ref):
     if getattr(a, "guard_slope_on", False):
         corr = G.limit_boost_slope(corr, f, float(getattr(a, "guard_slope", 24.0) or 0.0))
     corr = oct_smooth(corr, 1 / 12)
+    if thd_cap is not None:                  # strict: smoothing must not pull boost back into high-THD bands
+        corr = np.minimum(corr, thd_cap)
     band = (f >= a.fmin) & (f <= a.fmax)
     guard.update(bass_hz=f_guard, conf_used=w_conf is not None,
                  conf_low=float(np.mean(w_conf[band] < 0.99)) if w_conf is not None and band.any() else 0.0,

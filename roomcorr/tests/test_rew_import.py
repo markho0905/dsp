@@ -253,3 +253,18 @@ def test_distortion_guard_design(room):
     assert "失真保護" in (txt if isinstance(txt, str) else "\n".join(txt))
     t_off = an.design_text(d_off)
     assert "失真保護" not in (t_off if isinstance(t_off, str) else "\n".join(t_off))
+
+
+def test_distortion_guard_strict_after_smoothing(room):
+    """Where THD is at/above the limit the boost cap is 0 — the final (smoothed) correction must respect it too."""
+    import roomcorr_guard as G
+    meas = {c: dict(room[c]) for c in "LR"}
+    st = A.slot_settings("std")
+    on = A.params_from_settings(dict(st, guard_thd=True, guard_thd_pct=3.0))
+    dist = {"L": [(20.0, 20.0), (60.0, 20.0), (90.0, 0.2), (20000.0, 0.2)], "R": [(20.0, 0.2), (20000.0, 0.2)]}
+    an = A.Analysis(meas, {}, FS, distortion=dist)
+    d = an.design(on)
+    corr = d.info["L"]["corr"]
+    f = np.linspace(0, FS / 2, len(corr))
+    cap = G.thd_boost_cap(f, dist["L"], on.max_boost, 3.0)
+    assert np.all(corr <= cap + 1e-9)

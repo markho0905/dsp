@@ -51,3 +51,16 @@ def test_weights_change_the_choice(an):
     pg = A._score_parts(before, A._score_metrics(an, dsg, dsg))
     assert pf["freq"] <= pg["freq"] + 1e-9 and pg["gd"] <= pf["gd"] + 1e-9
     assert any("頻率響應 100%" in x for x in lf) and any("Group Delay 100%" in x for x in lg)
+
+
+def test_all_zero_weights_fall_back_to_defaults(an):
+    s0 = dict(A.slot_settings("std"), auto_score=True)
+    zero = dict(s0, auto_w_freq=0.0, auto_w_decay=0.0, auto_w_impulse=0.0, auto_w_gd=0.0, auto_w_coh=0.0)
+    assert A.score_weights(zero) == A.score_weights(s0)
+    assert A.score_weights_zero(zero) and not A.score_weights_zero(s0)
+    c0, l0, _ = A.auto_settings(an, zero, 0.0)
+    cd, ld, _ = A.auto_settings(an, s0, 0.0)
+    keys = [k for k in cd if not k.startswith("auto_w_")]
+    assert {k: c0[k] for k in keys} == {k: cd[k] for k in keys}
+    assert not any("綜合評分（）" in x for x in l0)
+    assert any("五項比重都是 0" in x for x in l0) and not any("五項比重都是 0" in x for x in ld)

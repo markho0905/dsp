@@ -620,6 +620,17 @@ class AdvancedDialog(QDialog):
             sp = dsp(0, 100, s.get(key, dflt), " %", 5)
             self.aw[key] = sp
             rows_w.append(row(c, sp, name, hlp, sub=True))
+        self.aw_warn = QLabel("五項比重都是 0：至少要有一項大於 0，否則會改用預設比重（30/25/15/15/15）。")
+        self.aw_warn.setWordWrap(True)
+        self.aw_warn.setStyleSheet("color:#C0392B;font-size:12px;")
+        c.v.addWidget(self.aw_warn)
+        rows_w.append(self.aw_warn)
+
+        def _aw_check(*_):
+            self.aw_warn.setVisible(not any(v.value() > 0 for v in self.aw.values()))
+        for sp in self.aw.values():
+            sp.valueChanged.connect(_aw_check)
+        _aw_check()
         follow(self.ascore, rows_w)
         m = win.mcfg
         c = card("量測與分析", "全部模式共用；預設關閉。")
