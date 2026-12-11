@@ -144,3 +144,23 @@ def test_auto_keeps_band_settings_and_scores_per_band(an):
     assert any(x.startswith("分頻段校正：每組候選") for x in lines)
     cand0, lines0, _ = A.auto_settings(an, dict(A.slot_settings("std"), **OFF), 0.5)
     assert not any(x.startswith("分頻段校正") for x in lines0)
+
+
+def test_lr_level_difference_corrected_in_every_band():
+    """The strength scales the shape of the correction, not the channel's broadband level: a speaker that is 2 dB
+    louder must come out matched in the treble too (before the fix it stayed up to ~2 dB louder above 500 Hz)."""
+    import mimo_selftest as S
+    meas = S.build_session(FS, 3)
+    loud = {c: dict(meas[c]) for c in "LR"}
+    for q in loud["R"]:
+        loud["R"][q] = np.asarray(loud["R"][q]) * 10 ** (2 / 20)
+    a0, a1 = A.Analysis(meas, {}, FS), A.Analysis(loud, {}, FS)
+    f = a0.f
+    for preset in ("平坦", "暖色下傾"):
+        d0, d1 = design(a0, preset=preset, **ON), design(a1, preset=preset, **ON)
+        for lo, hi in ((300, 500), (1000, 2000), (3000, 4500)):
+            sel = (f >= lo) & (f <= hi)
+            rl0 = d0.per["R"]["after"][sel] - d0.per["L"]["after"][sel]
+            rl1 = d1.per["R"]["after"][sel] - d1.per["L"]["after"][sel]
+            assert abs(float(np.mean(rl1 - rl0))) < 0.1, (preset, lo, hi, float(np.mean(rl1 - rl0)))
+

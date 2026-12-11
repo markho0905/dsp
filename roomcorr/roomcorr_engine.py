@@ -7,6 +7,7 @@ crossfade.  No GUI code in here.
 """
 import json
 import os
+import weakref
 from fractions import Fraction
 
 import numpy as np
@@ -187,12 +188,27 @@ class Engine:
         self.peak = np.zeros(self.n_out)
         self._alloc_ring()
 
+    def _conv_for(self, prof):
+        """The convolver prepared for this exact profile object, or None.  Looked up by id() for speed, but the
+        stored weak reference must point at `prof` itself: a Profile created after an older one was freed can get
+        the same id(), and must never play the older one's filter."""
+        e = self._convs.get(id(prof))
+        if e is None or e[0]() is not prof:
+            return None
+        return e[1]
+
     def prepare(self, prof):
-        if prof is not None and id(prof) not in self._convs:
-            self._convs[id(prof)] = MatrixConv(prof.outputs, self.B)
+        if prof is not None and self._conv_for(prof) is None:
+            k, convs = id(prof), self._convs
+
+            def _drop(wr, k=k, convs=convs):     # the profile was freed: release its convolver too
+                e = convs.get(k)
+                if e is not None and e[0] is wr:
+                    convs.pop(k, None)
+            self._convs[k] = (weakref.ref(prof, _drop), MatrixConv(prof.outputs, self.B))
 
     def forget(self, prof):
-        if prof is not None and prof not in (self._cur, self._from, self._want):
+        if prof is not None and prof not in (self._cur, self._from, self._want) and self._conv_for(prof) is not None:
             self._convs.pop(id(prof), None)
 
     def select(self, prof, ref=None):
@@ -243,7 +259,7 @@ class Engine:
 
     def _render(self, slot, x, dry):
         out = np.zeros((len(x), self.n_out))
-        mc = None if slot is None else self._convs.get(id(slot))
+        mc = None if slot is None else self._conv_for(slot)
         if mc is None:
             out[:, :2] = dry * self.bypass_gain()
             return out
@@ -260,7 +276,7 @@ class Engine:
         dry = self._delayed(len(x), self.bypass_delay())
         # Keep the reference filter running while bypassed, so switching back is seamless.
         if self._cur is None and self._ref is not None:
-            mc = self._convs.get(id(self._ref))
+            mc = self._conv_for(self._ref)
             if mc is not None:
                 self._conv(mc, x)
         y = self._render(self._cur, x, dry)

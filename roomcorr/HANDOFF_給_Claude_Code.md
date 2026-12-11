@@ -336,3 +336,21 @@
 - bitcheck（`band_strength=False` vs main e2d827b）：std/night × 一般/MIMO/模態/相位工具/線性相位 的濾波器、交叉濾波器、
   報告文字，M，FIR 工具 optimise 的鏈與指標，auto 與 auto_score 的結果／候選／文字 —— 38 項全部相同。
 - 測試：`tests/test_band_strength.py`（10 項：預設開、一次性遷移、強度 100% ＝關閉、MIMO、FIR 工具、auto 評分…）。
+
+## 兩個錯誤修正（2026-12-11，雲端 session，程式碼審閱後使用者同意修正）
+- **播放可能用到舊濾波器**：`Engine` 以 `id(prof)` 快取卷積器，但 app 從不呼叫 `forget()`，而 `reload_profiles`／
+  `set_preview`／`_audition_profile` 每次都建新的 Profile。舊 Profile 被釋放後，新的 Profile 可能拿到同一個 id，
+  引擎就播舊卷積器（模擬 60 次切換有 38 次播錯），卷積器也一直累積。修正：`_convs[id] = (weakref, MatrixConv)`，
+  查詢走 `_conv_for(prof)`，必須 `weakref() is prof` 才算命中；Profile 被釋放時 weakref 回呼把卷積器一起移除。
+  CamillaEngine 有自己的 prepare/forget，沒有動。測試 `tests/test_engine_bypass.py::test_reloaded_profile_never_plays_a_freed_profiles_filter`。
+- **REW 位置比重沒進到幅度修正**：`measured_db` 在有 smooth_oct（app 一定有）時用不加權的 `np.mean` 重算，比重只影響
+  `d["M"]`、參考電平與 excess phase。新增 `roomcorr.power_avg(d)`：有 `d["wts"]` 時加權，沒有時就是原本的 `np.mean`。
+  用在 `measured_db`、`band_report`、`plot_channel` 與 `Analysis.design` 的 after 曲線（MIMO 路徑沒有比重，不變）。
+  這是修錯（比重本來就該影響設計），沒有比重時輸出與 main 逐位元相同（已驗證 std/night × plain/MIMO/modal、M、auto_settings）。
+  測試 `tests/test_rew_import.py::test_weights_reach_the_designed_correction`。
+- **分頻段校正讓高頻左右音量差不被修正**（同日，使用者同意一起修進 PR #37）：`design_filter` 原本 `corr = corr * bs`，
+  連每聲道的整體音量調整（自己的電平拉到共同電平，維持左右平衡）也一起打折。右喇叭大 2 dB 的測試裡，300–450 Hz 對齊，
+  1–2 kHz 仍差 1.6 dB、3–4.5 kHz 差 1.9 dB。修正：`lvl = (common_ref - d["ref"]) * g`，`corr = corr * bs + lvl * (1 - bs)`，
+  強度只縮放曲線形狀；bs = 1 時與不縮放逐位元相同，關閉分頻段校正時與之前逐位元相同。自動最佳化評分與 FIR 工具的
+  「預期響應」改用 `R.band_strength_intended`（量測先扣掉自己的電平再套強度），與設計一致。
+  測試 `tests/test_band_strength.py::test_lr_level_difference_corrected_in_every_band`。

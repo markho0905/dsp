@@ -345,6 +345,14 @@ def analyse(irs, fs, nfft, a, cal):
     return f, Hs
 
 
+def power_avg(d):
+    """Multi-position power average of d["Hs"], weighted by d["wts"] when prep() was given weights (REW import);
+    without weights this is the original equal np.mean, bit for bit."""
+    if d.get("wts") is None:
+        return np.mean(np.abs(d["Hs"]) ** 2, axis=0)
+    return np.average(np.abs(d["Hs"]) ** 2, axis=0, weights=np.asarray(d["wts"], float))
+
+
 def prep(f, Hs, a, wts=None):
     """wts (added, optional): one weight per position for the multi-position average; None = equal (original)."""
     w = smooth_width(f)
@@ -411,7 +419,7 @@ def measured_db(f, d, a):
     M = d["M"]
     so = getattr(a, "smooth_oct", None)
     if so:                                   # user-selected smoothing of the measured response
-        M = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0), float(so)) + TINY)
+        M = 10 * np.log10(oct_smooth(power_avg(d), float(so)) + TINY)
     if getattr(a, "env_smooth", False):      # added (Acourate-style): ride the peaks, bridge the dips
         M = peak_envelope_db(f, M, float(getattr(a, "env_width", 1 / 3)))
     return M
@@ -447,6 +455,14 @@ def band_strength_curve(f, a):
     s = np.clip([float(getattr(a, "bs_low", 100.0)), float(getattr(a, "bs_mid", 50.0)),
                  float(getattr(a, "bs_high", 0.0))], 0.0, 100.0) / 100.0
     return np.interp(np.log2(np.maximum(f, 1e-3)), np.log2([f1, f2, f3]), s)
+
+
+def band_strength_intended(f, before, tgt, bs, ref_band):
+    """分頻段校正: the response a per-band design intends (dB, relative like `before` and `tgt`): the measurement at its
+    own level brought to the common level, plus strength x (target - that).  Used to score and to drive the FIR tool."""
+    sel = (f >= ref_band[0]) & (f <= ref_band[1])
+    own = before - float(np.mean(before[sel])) if sel.any() else before
+    return own + bs * (tgt - own)
 
 
 def design_filter(f, d, fs, nfft, a, common_ref):
@@ -510,7 +526,11 @@ def design_filter(f, d, fs, nfft, a, common_ref):
         corr = np.minimum(corr, thd_cap)
     bs = band_strength_curve(f, a)           # added: 分頻段校正 (off: None, nothing changes)
     if bs is not None:
-        corr = corr * bs
+        # The strength scales the shape of the correction only.  The channel's broadband level change (its own level
+        # brought to the common level, which keeps the L/R balance) stays in full at every frequency of the band;
+        # scaling it too left a louder speaker louder in the treble.  bs == 1 gives exactly the unscaled corr.
+        lvl = (float(common_ref) - float(d["ref"])) * g
+        corr = corr * bs + lvl * (1.0 - bs)
     band = (f >= a.fmin) & (f <= a.fmax)
     guard.update(bass_hz=f_guard, conf_used=w_conf is not None,
                  conf_low=float(np.mean(w_conf[band] < 0.99)) if w_conf is not None and band.any() else 0.0,
@@ -622,7 +642,7 @@ def band_report(f, d, Ft, tgt, lo, hi):
 
     def stat(g2):
         db = np.array([10 * np.log10(oct_smooth(np.abs(H) ** 2 * g2, d["w"]) + TINY) for H in d["Hs"]])
-        avg = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * g2, d["w"]) + TINY)
+        avg = 10 * np.log10(oct_smooth(power_avg(d) * g2, d["w"]) + TINY)
         e_avg = np.sqrt(np.mean((avg - tgt)[sel] ** 2))
         e_pos = np.mean([np.sqrt(np.mean((x - tgt)[sel] ** 2)) for x in db])
         return e_avg, e_pos
@@ -634,7 +654,7 @@ def plot_channel(path, f, d, info, Ft, h, fs):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     ix = np.unique(np.geomspace(2, len(f) - 1, 1500).astype(int))
-    after = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * np.abs(Ft) ** 2, d["w"]) + TINY)
+    after = 10 * np.log10(oct_smooth(power_avg(d) * np.abs(Ft) ** 2, d["w"]) + TINY)
     fig, ax = plt.subplots(3, 1, figsize=(7, 10))
     for H in d["Hs"]:
         ax[0].semilogx(f[ix], 10 * np.log10(oct_smooth(np.abs(H) ** 2, d["w"]) + TINY)[ix], color="0.8", lw=0.7)
