@@ -202,6 +202,22 @@ def test_weights_reach_the_designed_correction(room):
     assert np.std(dev) > 0.2           # the weights now change the shape of the correction, not just its level
 
 
+def test_fir_tool_model_uses_the_weighted_average(room):
+    """The FIR tool / overall-score model predicts with the same weighted position average the design uses, so its
+    one-click optimise does not add EQ that pulls the result back toward the equal average."""
+    import roomcorr_firopt as FO
+    meas = {c: dict(room[c]) for c in "LR"}
+    w = A.Analysis(meas, {}, FS, weights={"L": {"1": 4.0, "2": 1.0, "3": 0.0}})
+    ds = w.design(A.params_from_settings(dict(A.slot_settings("std"), band_strength=False)))
+    m = FO.Model(w, ds.h, ds.tgt_rel, FS)
+    f, H = w.f, w.data["L"]["Hs"]
+    P = np.abs(H * np.fft.rfft(ds.h["L"], w.nfft)[None, :]) ** 2
+    exp = 10 * np.log10(np.interp(m.fg, f, FO._box_smooth(f, (4 * P[0] + P[1]) / 5, 1 / 12)) + FO.TINY)
+    assert np.ptp((m.base["L"] - exp)[(m.fg > 20) & (m.fg < 16000)]) < 1e-6   # same curve up to the common offset
+    eq = 10 * np.log10(np.interp(m.fg, f, FO._box_smooth(f, P.mean(axis=0), 1 / 12)) + FO.TINY)
+    assert np.ptp((m.base["L"] - eq)[(m.fg > 30) & (m.fg < 300)]) > 0.5      # not the equal average any more
+
+
 def test_rejects_bad_selection(tmp_path, room):
     s = Session(str(tmp_path / "bad"))
     one = dict(ir=room["L"][1], fs=FS, t0=-0.01)

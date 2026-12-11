@@ -132,6 +132,42 @@ def test_reloaded_profile_never_plays_a_freed_profiles_filter():
     assert len(e._convs) <= 6
 
 
+def test_unbypass_after_reload_is_seamless():
+    """Profiles are rebuilt on export / reload.  Reloaded while bypassed, the new reference profile must still be kept
+    running, so switching back crossfades from the delayed dry signal into a filter with a full history."""
+    d = 1440
+    p1 = Profile("t", make_filter(d), make_filter(d, seed=1), FS)
+    p2 = Profile("t", make_filter(d), make_filter(d, seed=1), FS)       # same filter, new object (reload)
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((80 * B, 2)) * 0.1
+    e = new_engine(p1)
+    ref = new_engine(p2)
+    ref.select(p2)
+    y_ref = run(ref, x, {})
+    out = []
+    for k in range(80):
+        if k == 0:
+            e.select(p1)
+        elif k == 10:
+            e.select(None, p1)                     # bypass
+        elif k == 12:
+            e.select(None, p2)                     # reload while bypassed
+            assert e._conv_for(p2) is not None
+            e.forget(p2)                           # the bypass reference is never dropped
+            assert e._conv_for(p2) is not None
+        elif k == 40:
+            e.select(p2)                           # back to the correction
+        out.append(e.process_block(x[k * B:(k + 1) * B]))
+    y = np.concatenate(out)
+    t0 = 40 * B
+    n = int(np.ceil(e.fade_len / B)) * B + 4 * B
+    dry = np.zeros_like(x)
+    dry[d:] = x[:-d]
+    w = np.clip(np.arange(n) / e.fade_len, 0, 1)[:, None]
+    expect = dry[t0:t0 + n] * (1 - w) + y_ref[t0:t0 + n] * w
+    assert np.allclose(y[t0:t0 + n], expect, atol=1e-9)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

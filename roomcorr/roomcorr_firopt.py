@@ -69,10 +69,13 @@ class Model:
             if (c + oth) in Fx and an.pairs:              # source c reaches the listener through both speakers
                 prs = [an.pairs[k] for k in sorted(an.pairs)]
                 P = np.abs(np.stack([q["H" + c] * F[c] + q["H" + oth] * Fx[c + oth] for q in prs])) ** 2
+                wts = None                                # (the MIMO pairs carry no position weights)
             else:
                 Hs = np.asarray(an.data[c]["Hs"])
                 P = np.abs(Hs * F[c][None, :]) ** 2
-            pm = _box_smooth(f, P.mean(axis=0), 1 / 12)
+                wts = an.data[c].get("wts")               # REW import: the same weighted average the design uses
+            pm = _box_smooth(f, P.mean(axis=0) if wts is None else np.average(P, axis=0, weights=np.asarray(wts, float)),
+                             1 / 12)
             self.base[c] = 10 * np.log10(np.interp(fg, f, pm) + TINY)
             dbs = np.array([10 * np.log10(np.interp(fg, f, _box_smooth(f, p, 1 / 6)) + TINY) for p in P])
             self.spread[c] = dbs.std(axis=0) if len(dbs) > 1 else np.zeros(n)

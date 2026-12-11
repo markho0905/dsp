@@ -354,3 +354,13 @@
   強度只縮放曲線形狀；bs = 1 時與不縮放逐位元相同，關閉分頻段校正時與之前逐位元相同。自動最佳化評分與 FIR 工具的
   「預期響應」改用 `R.band_strength_intended`（量測先扣掉自己的電平再套強度），與設計一致。
   測試 `tests/test_band_strength.py::test_lr_level_difference_corrected_in_every_band`。
+- **#37 review 後的兩個補修**（2026-12-11，使用者同意）：
+  - FIR 工具／綜合評分的預測模型 `firopt.Model` 改用和設計相同的加權位置平均（`an.data[c]["wts"]`，np.average；
+    MIMO pairs 路徑沒有比重，不變）。否則有 REW 比重時，設計用加權平均、模型用等權平均，一鍵最佳化會加 PEQ 把比重的效果拉回去。
+    沒有比重時逐位元相同（bitcheck 38 項）。測試 `tests/test_rew_import.py::test_fir_tool_model_uses_the_weighted_average`。
+  - 引擎 `select(None, ref)` 也 `prepare(ref)`，`forget()` 不丟 `_ref`：在 bypass 中重新匯出／重新載入後，新的參考 Profile
+    沒有卷積器，按 B 切回時濾波器從冷啟動開始（前 ~延遲 的輸出幾乎無聲，交叉漸變時音量凹陷）。現在 bypass 期間參考濾波器
+    持續運轉，切回時無縫。測試 `tests/test_engine_bypass.py::test_unbypass_after_reload_is_seamless`。
+  - review 其他發現（原本就存在，未修）：MIMO 路徑的 after／統計沒有比重；位置一致性保護與預振鈴保護不看比重；
+    `band_report` 的各位置誤差（auto 的 pos_lo）不看比重；weakref 回呼可能在音訊執行緒釋放舊卷積器（小緩衝可能 xrun）；
+    `_drop` 的閉包形成循環參照，換到 CamillaDSP 引擎後舊卷積器要等 gc 才釋放。

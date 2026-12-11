@@ -208,7 +208,8 @@ class Engine:
             self._convs[k] = (weakref.ref(prof, _drop), MatrixConv(prof.outputs, self.B))
 
     def forget(self, prof):
-        if prof is not None and prof not in (self._cur, self._from, self._want) and self._conv_for(prof) is not None:
+        if (prof is not None and prof not in (self._cur, self._from, self._want, self._ref)
+                and self._conv_for(prof) is not None):
             self._convs.pop(id(prof), None)
 
     def select(self, prof, ref=None):
@@ -219,6 +220,7 @@ class Engine:
             self._ref = prof
         elif ref is not None:
             self._ref = ref
+            self.prepare(ref)                    # keep the reference filter warm while bypassed (seamless un-bypass)
         self._want = prof
 
     def bypass_gain(self):
