@@ -1930,6 +1930,12 @@ class MainWindow(QMainWindow):
         if req is not None and self._auto_stale(req, slot, an):
             return
         cand, lines, ds = res
+        sf = self.slot_folder()                     # 覆蓋前先問：這個模式已經有存好的濾波器時，前一組不會保留
+        had = os.path.isdir(sf) and any(fn.lower().endswith(".wav") for fn in os.listdir(sf))
+        if had and QMessageBox.question(self, "自動最佳化完成", "\n".join(lines) + f"\n\n要把結果存入「{self.slot_name()}」"
+                                        "並取代目前的濾波器嗎？（目前那組不會保留）") != QMessageBox.Yes:
+            self.status(f"自動最佳化的結果沒有套用，「{self.slot_name()}」的濾波器和設定都沒變")
+            return
         self.cur.update(cand)
         self.save_cfg()
         # any design computed before this result is stale: drop it so it can't replace the optimised filter

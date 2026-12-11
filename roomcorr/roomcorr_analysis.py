@@ -255,8 +255,8 @@ class Analysis:
         for ch in "LR":
             oth = "R" if ch == "L" else "L"
             G2 = np.abs(Ft[ch]) ** 2
-            if Fx and (oth + ch) in Fx:          # MIMO support path into this speaker: worst of own / own + cross
-                G2 = np.maximum(G2, np.abs(Ft[ch] + Fx[oth + ch]) ** 2)
+            if Fx and (oth + ch) in Fx:          # MIMO support path into this speaker: worst case for any stereo content
+                G2 = (np.abs(Ft[ch]) + np.abs(Fx[oth + ch])) ** 2
             g = 10 * np.log10(R.erb_smooth(f, G2 * scale ** 2) + TINY)
             out["curve"][ch] = g
             gb = g[band]
@@ -612,10 +612,10 @@ class Analysis:
             Fx[key] = rfft(hx[key], nfft)
         band = (f >= 20) & (f <= 20000)
         peak = {}
-        for ch in "LR":                          # per speaker output: own path alone, or own + cross path for mono content
-            oth = "R" if ch == "L" else "L"
+        for ch in "LR":                          # per speaker output: own path + cross path, worst case for any stereo
+            oth = "R" if ch == "L" else "L"      # content (|Ft|+|Fx|; mono content only reached |Ft+Fx|)
             x = Fx[oth + ch][band] if (oth + ch) in Fx else 0.0
-            peak[ch] = np.maximum(np.abs(Ft[ch][band]), np.abs(Ft[ch][band] + x))
+            peak[ch] = np.abs(Ft[ch][band]) + np.abs(x)
         gmax = max(float(peak[c].max()) for c in "LR")
         scale = min(1.0, 10 ** (-p.headroom / 20) / gmax)
         risk0 = self.clip_risk(Ft, 1.0, Fx)

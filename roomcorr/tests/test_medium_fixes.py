@@ -160,3 +160,55 @@ def test_second_copy_does_not_get_the_lock(tmp_path):
     again = single_instance_lock(p, wait_ms=100)
     assert again is not None
     again.unlock()
+
+
+# ---- MIMO headroom: the scale keeps every speaker under the headroom for any stereo content, not only mono
+def test_mimo_headroom_covers_any_stereo_content():
+    import mimo_selftest as MS
+    import roomcorr_analysis as A
+    fs = 48000
+    an = A.Analysis(MS.build_session(fs, 3), {}, fs)
+    s = dict(A.slot_settings("std"))
+    s["mimo"] = True
+    ds = an.design(A.params_from_settings(s))
+    assert ds.mimo_used and ds.Fx
+    band = (an.f >= 20) & (an.f <= 20000)
+    lim = 10 ** (-ds.params.headroom / 20)
+    for ch, oth in (("L", "R"), ("R", "L")):
+        worst = (np.abs(ds.Ft[ch][band]) + np.abs(ds.Fx[oth + ch][band])) * ds.scale   # L and R content at its worst phase
+        assert worst.max() <= lim * (1 + 1e-9)
+
+
+# ---- 自動最佳化: asks before it replaces a filter that is already saved
+def _auto_win(tmp_path, saved, answer, monkeypatch):
+    from types import SimpleNamespace as NS
+    import roomcorr_app as AP
+    sf = tmp_path / "標準"
+    if saved:
+        sf.mkdir(parents=True)
+        (sf / "L.wav").write_bytes(b"")
+    asked, exported = [], []
+    monkeypatch.setattr(AP.QMessageBox, "question", staticmethod(lambda *a, **k: asked.append(a[1]) or answer))
+    monkeypatch.setattr(AP.QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    sig = NS(emit=lambda *a: None)
+    w = NS(oworker=1, cur={"taps": 1}, slot_folder=lambda: str(sf), slot_name=lambda: "標準", save_cfg=lambda: None,
+           design_timer=NS(stop=lambda: None), settingsChanged=sig, designChanged=sig, status=lambda m: None,
+           export_current=lambda **k: exported.append(k), set_enabled=lambda v: None, goto=lambda p: None)
+    AP.MainWindow._auto_done(w, ({"taps": 2}, ["結果"], "ds"))
+    return w, asked, exported
+
+
+def test_auto_optimize_asks_before_replacing_a_saved_filter(tmp_path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import roomcorr_app as AP
+    w, asked, exported = _auto_win(tmp_path, True, AP.QMessageBox.No, monkeypatch)
+    assert asked == ["自動最佳化完成"] and exported == [] and w.cur == {"taps": 1}     # declined: nothing changes
+    w, asked, exported = _auto_win(tmp_path / "b", True, AP.QMessageBox.Yes, monkeypatch)
+    assert asked and len(exported) == 1 and w.cur == {"taps": 2}
+
+
+def test_auto_optimize_saves_without_asking_when_nothing_is_saved_yet(tmp_path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import roomcorr_app as AP
+    w, asked, exported = _auto_win(tmp_path, False, AP.QMessageBox.No, monkeypatch)
+    assert asked == [] and len(exported) == 1 and w.cur == {"taps": 2}

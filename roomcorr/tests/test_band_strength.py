@@ -102,7 +102,8 @@ def test_mimo_follows_strength(an):
         assert np.array_equal(off.hx[k], full.hx[k])
     half = design(an, mimo=True, **dict(ON, bs_low=50.0, bs_mid=50.0))
     for k in off.hx:                                             # the support path is scaled down with the strength
-        assert np.sum(half.hx[k] ** 2) < np.sum(off.hx[k] ** 2)
+        # (compared before the output scale: the headroom scale itself depends on the support path, |Ft| + |Fx|)
+        assert np.sum((half.hx[k] / half.scale) ** 2) < np.sum((off.hx[k] / off.scale) ** 2)
 
 
 def test_warm_preset_and_report(an):
