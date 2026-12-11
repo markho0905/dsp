@@ -179,6 +179,29 @@ def test_weights(room):
     assert np.all(np.isfinite(ds.h["L"]))
 
 
+def test_weights_reach_the_designed_correction(room):
+    """The magnitude correction is designed against the weighted average too, not only the displayed curve."""
+    import roomcorr as R
+    meas = {c: dict(room[c]) for c in "LR"}
+    base = A.Analysis(meas, {}, FS)
+    w = A.Analysis(meas, {}, FS, weights={"L": {"1": 4.0, "2": 1.0, "3": 0.0}})
+    p = A.params_from_settings(A.slot_settings("std"))
+    assert p.smooth_oct
+    f, d = w.f, w.data["L"]
+    H = d["Hs"]
+    exp = 10 * np.log10(R.oct_smooth((4 * np.abs(H[0]) ** 2 + np.abs(H[1]) ** 2) / 5, float(p.smooth_oct)) + R.TINY)
+    assert np.allclose(R.measured_db(f, d, p), exp)
+    eq = R.measured_db(f, base.data["L"], p)
+    assert np.max(np.abs(R.measured_db(f, d, p) - eq)[(f > 30) & (f < 300)]) > 0.5
+    # without weights: unchanged
+    assert np.array_equal(R.power_avg(base.data["L"]), np.mean(np.abs(base.data["L"]["Hs"]) ** 2, axis=0))
+    c0 = base.design(p).info["L"]["corr"]
+    c1 = w.design(p).info["L"]["corr"]
+    sel = (f > 30) & (f < 300)
+    dev = (c1 - c0)[sel]
+    assert np.std(dev) > 0.2           # the weights now change the shape of the correction, not just its level
+
+
 def test_rejects_bad_selection(tmp_path, room):
     s = Session(str(tmp_path / "bad"))
     one = dict(ir=room["L"][1], fs=FS, t0=-0.01)

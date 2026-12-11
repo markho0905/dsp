@@ -107,6 +107,31 @@ def test_idle_convolver_is_reset():
     assert np.abs(y[30 * B + e.fade_len:, 0]).max() < 1e-12
 
 
+def test_reloaded_profile_never_plays_a_freed_profiles_filter():
+    """The app rebuilds Profile objects on every export / preview / audition.  A new Profile can get the id() of
+    a freed one; it must still play its own filter, and freed profiles' convolvers must not pile up."""
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal((B, 2)) * 0.1
+
+    def mk(g):
+        h = np.zeros(2048)
+        h[0] = g
+        return Profile("p", h, h.copy(), FS)
+
+    e = Engine()
+    e.configure(FS, B, 2)
+    for it in range(20):
+        profiles = {s: mk(0.1 * (i + 1) + 0.01 * (it + 1)) for i, s in enumerate("abc")}
+        for s in "abc":
+            e.select(profiles[s])
+            for _ in range(int(np.ceil(e.fade_len / B)) + 2):
+                y = e.process_block(x)
+            g = profiles[s].outputs[0]["paths"][0][1][0]
+            assert np.allclose(y[:, 0], x[:, 0] * g, atol=1e-9), (it, s)
+        del profiles
+    assert len(e._convs) <= 6
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

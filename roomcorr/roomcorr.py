@@ -345,6 +345,14 @@ def analyse(irs, fs, nfft, a, cal):
     return f, Hs
 
 
+def power_avg(d):
+    """Multi-position power average of d["Hs"], weighted by d["wts"] when prep() was given weights (REW import);
+    without weights this is the original equal np.mean, bit for bit."""
+    if d.get("wts") is None:
+        return np.mean(np.abs(d["Hs"]) ** 2, axis=0)
+    return np.average(np.abs(d["Hs"]) ** 2, axis=0, weights=np.asarray(d["wts"], float))
+
+
 def prep(f, Hs, a, wts=None):
     """wts (added, optional): one weight per position for the multi-position average; None = equal (original)."""
     w = smooth_width(f)
@@ -411,7 +419,7 @@ def measured_db(f, d, a):
     M = d["M"]
     so = getattr(a, "smooth_oct", None)
     if so:                                   # user-selected smoothing of the measured response
-        M = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0), float(so)) + TINY)
+        M = 10 * np.log10(oct_smooth(power_avg(d), float(so)) + TINY)
     if getattr(a, "env_smooth", False):      # added (Acourate-style): ride the peaks, bridge the dips
         M = peak_envelope_db(f, M, float(getattr(a, "env_width", 1 / 3)))
     return M
@@ -603,7 +611,7 @@ def band_report(f, d, Ft, tgt, lo, hi):
 
     def stat(g2):
         db = np.array([10 * np.log10(oct_smooth(np.abs(H) ** 2 * g2, d["w"]) + TINY) for H in d["Hs"]])
-        avg = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * g2, d["w"]) + TINY)
+        avg = 10 * np.log10(oct_smooth(power_avg(d) * g2, d["w"]) + TINY)
         e_avg = np.sqrt(np.mean((avg - tgt)[sel] ** 2))
         e_pos = np.mean([np.sqrt(np.mean((x - tgt)[sel] ** 2)) for x in db])
         return e_avg, e_pos
@@ -615,7 +623,7 @@ def plot_channel(path, f, d, info, Ft, h, fs):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     ix = np.unique(np.geomspace(2, len(f) - 1, 1500).astype(int))
-    after = 10 * np.log10(oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * np.abs(Ft) ** 2, d["w"]) + TINY)
+    after = 10 * np.log10(oct_smooth(power_avg(d) * np.abs(Ft) ** 2, d["w"]) + TINY)
     fig, ax = plt.subplots(3, 1, figsize=(7, 10))
     for H in d["Hs"]:
         ax[0].semilogx(f[ix], 10 * np.log10(oct_smooth(np.abs(H) ** 2, d["w"]) + TINY)[ix], color="0.8", lw=0.7)

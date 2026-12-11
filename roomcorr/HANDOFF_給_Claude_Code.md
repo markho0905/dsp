@@ -284,3 +284,15 @@
 - 修正：`main()` 改呼叫 `roomcorr_tabs.exit_after_quit(rc, sync=w.cfg.sync)`：事件迴圈結束後最多等 1.5 秒讓 Worker 算完；
   仍在算就先 `QSettings.sync()`、flush，再 `os._exit(rc)` 跳過直譯器收尾。播放引擎在 aboutToQuit 已停止（CamillaDSP 也結束）。
   沒有計算在跑時照舊 `sys.exit(rc)`。測試 `tests/test_quit.py`（子行程 `tests/quit_check.py`）。
+
+## 兩個錯誤修正（2026-12-11，雲端 session，程式碼審閱後使用者同意修正）
+- **播放可能用到舊濾波器**：`Engine` 以 `id(prof)` 快取卷積器，但 app 從不呼叫 `forget()`，而 `reload_profiles`／
+  `set_preview`／`_audition_profile` 每次都建新的 Profile。舊 Profile 被釋放後，新的 Profile 可能拿到同一個 id，
+  引擎就播舊卷積器（模擬 60 次切換有 38 次播錯），卷積器也一直累積。修正：`_convs[id] = (weakref, MatrixConv)`，
+  查詢走 `_conv_for(prof)`，必須 `weakref() is prof` 才算命中；Profile 被釋放時 weakref 回呼把卷積器一起移除。
+  CamillaEngine 有自己的 prepare/forget，沒有動。測試 `tests/test_engine_bypass.py::test_reloaded_profile_never_plays_a_freed_profiles_filter`。
+- **REW 位置比重沒進到幅度修正**：`measured_db` 在有 smooth_oct（app 一定有）時用不加權的 `np.mean` 重算，比重只影響
+  `d["M"]`、參考電平與 excess phase。新增 `roomcorr.power_avg(d)`：有 `d["wts"]` 時加權，沒有時就是原本的 `np.mean`。
+  用在 `measured_db`、`band_report`、`plot_channel` 與 `Analysis.design` 的 after 曲線（MIMO 路徑沒有比重，不變）。
+  這是修錯（比重本來就該影響設計），沒有比重時輸出與 main 逐位元相同（已驗證 std/night × plain/MIMO/modal、M、auto_settings）。
+  測試 `tests/test_rew_import.py::test_weights_reach_the_designed_correction`。

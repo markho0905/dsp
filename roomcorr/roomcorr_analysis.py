@@ -606,7 +606,7 @@ class Analysis:
                 st_lo = self._band_stats(f, d["w"], before, after_c, info[ch]["tgt"], p.fmin, 300)
                 st_hi = self._band_stats(f, d["w"], before, after_c, info[ch]["tgt"], 300, p.fmax)
             else:
-                after = 10 * np.log10(R.oct_smooth(np.mean(np.abs(d["Hs"]) ** 2, axis=0) * np.abs(Ft[ch]) ** 2, d["w"]) + TINY)
+                after = 10 * np.log10(R.oct_smooth(R.power_avg(d) * np.abs(Ft[ch]) ** 2, d["w"]) + TINY)
                 st_lo = R.band_report(f, d, Ft[ch], info[ch]["tgt"], p.fmin, 300)
                 st_hi = R.band_report(f, d, Ft[ch], info[ch]["tgt"], 300, p.fmax)
             per[ch] = dict(before=d["M"] - common, after=after - common,
