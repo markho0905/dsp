@@ -952,7 +952,7 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
             r = ds.per[ch]
             tgt = ds.tgt_rel
             if bs is not None:                       # (high band kept as measured is not an error)
-                tgt = r["before"] + bs * (tgt - r["before"])
+                tgt = R.band_strength_intended(f, r["before"], tgt, bs, ds.params.ref_band)
             e_lo = _band_rms(f, r["after"] - tgt, fmin, 300)
             e_hi = _band_rms(f, r["after"] - tgt, 300, fmax)
             (_, _), (_, pos_lo) = r["stats_lo"]
@@ -1034,7 +1034,8 @@ def band_model_args(an, ds):
     bs = R.band_strength_curve(an.f, ds.params)
     if bs is None:
         return {}
-    return dict(tgt_ch={c: ds.per[c]["before"] + bs * (ds.tgt_rel - ds.per[c]["before"]) for c in "LR"}, wband=bs)
+    return dict(tgt_ch={c: R.band_strength_intended(an.f, ds.per[c]["before"], ds.tgt_rel, bs, ds.params.ref_band)
+                        for c in "LR"}, wband=bs)
 
 
 def _score_parts(before, after):

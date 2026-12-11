@@ -457,6 +457,14 @@ def band_strength_curve(f, a):
     return np.interp(np.log2(np.maximum(f, 1e-3)), np.log2([f1, f2, f3]), s)
 
 
+def band_strength_intended(f, before, tgt, bs, ref_band):
+    """分頻段校正: the response a per-band design intends (dB, relative like `before` and `tgt`): the measurement at its
+    own level brought to the common level, plus strength x (target - that).  Used to score and to drive the FIR tool."""
+    sel = (f >= ref_band[0]) & (f <= ref_band[1])
+    own = before - float(np.mean(before[sel])) if sel.any() else before
+    return own + bs * (tgt - own)
+
+
 def design_filter(f, d, fs, nfft, a, common_ref):
     """a.phase_mode: 'mixed' (default) | 'min' (minimum phase only) | 'linear' (zero-phase magnitude correction)."""
     tgt = common_ref + target_db(f, a)
@@ -518,7 +526,11 @@ def design_filter(f, d, fs, nfft, a, common_ref):
         corr = np.minimum(corr, thd_cap)
     bs = band_strength_curve(f, a)           # added: 分頻段校正 (off: None, nothing changes)
     if bs is not None:
-        corr = corr * bs
+        # The strength scales the shape of the correction only.  The channel's broadband level change (its own level
+        # brought to the common level, which keeps the L/R balance) stays in full at every frequency of the band;
+        # scaling it too left a louder speaker louder in the treble.  bs == 1 gives exactly the unscaled corr.
+        lvl = (float(common_ref) - float(d["ref"])) * g
+        corr = corr * bs + lvl * (1.0 - bs)
     band = (f >= a.fmin) & (f <= a.fmax)
     guard.update(bass_hz=f_guard, conf_used=w_conf is not None,
                  conf_low=float(np.mean(w_conf[band] < 0.99)) if w_conf is not None and band.any() else 0.0,
