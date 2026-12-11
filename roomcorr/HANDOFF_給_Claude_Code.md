@@ -284,3 +284,35 @@
 - 修正：`main()` 改呼叫 `roomcorr_tabs.exit_after_quit(rc, sync=w.cfg.sync)`：事件迴圈結束後最多等 1.5 秒讓 Worker 算完；
   仍在算就先 `QSettings.sync()`、flush，再 `os._exit(rc)` 跳過直譯器收尾。播放引擎在 aboutToQuit 已停止（CamillaDSP 也結束）。
   沒有計算在跑時照舊 `sys.exit(rc)`。測試 `tests/test_quit.py`（子行程 `tests/quit_check.py`）。
+
+## 分頻段校正與「暖色下傾」目標（2026-12-11，雲端 session；預設關閉，關閉時與 main 逐位元相同）
+- 來源：使用者分享的 ChatGPT 對話「改善DRC平面感」。要點：目標曲線不要全平；分段校正（低頻積極、200–500 Hz 謹慎、
+  500 Hz 以上保留喇叭）；只削峰不補谷；只修多位置一致的相位；「校正強度」要同時縮放 EQ、相位與時間域修正。
+  另外讀了兩份參考資料：
+  - Toole, "The Measurement and Calibration of Sound Reproducing Systems", JAES 63(7/8) 2015
+    （https://linkwitzlab.com/Toole-Room%20calibration.pdf）。小房間轉換頻率約 200–300 Hz：以下駐波主導、等化有效
+    （低頻駐波可在單一位置削峰；200–300 Hz 的鄰近邊界效應用多位置平均修）；以上是喇叭指向性與反射主導，1/3 oct 以上解析度
+    的峰谷是非最小相位現象，照幾個量測點去修會產生新的頻譜起伏、「讓好喇叭變差」。等化修不了喇叭指向性。
+    受偏好的穩態室內曲線是向低頻上升、整體下傾（Olive 等人），但聽者差異大 → 建議保留低音／高音調整。
+    低頻量測需要高解析度（約 1/20 oct），中高頻看寬趨勢即可；±3 dB 容差太寬。
+  - Dirac：官網白皮書頁面有 Vercel 防機器人擋住；讀了 NAD 轉載的 Dirac Live 白皮書（產品摘要：多位置、混合相位、
+    同時修頻率與脈衝響應）與 Dirac Research 的 M. Johansson, "On room correction and equalization of sound systems"
+    （cdn.sanity.io 上的 PDF）。要點：只修多位置都一致、可穩健反轉的零點（隨位置移動的不要修）；幅度修正要用「穩態」的
+    感知頻響、脈衝／相位修正要用「暫態」的表示（去掉晚期反射），兩者不要混用；濾波器在高頻不應有快速起伏（代表在修晚期
+    殘響的細節，會讓左右去相關、音像擴散）；高頻的相位修正在幾公分外就失效；正前／正後 5–10 ms 內的反射多位置一致、可修，
+    側向反射有益、修不了也不該修；預振鈴約 −30 dB 以下可接受；超低音用最小相位就夠。
+- 對照：RoomCorr 原本就有大部分做法 —— FDW（15 週期，低頻長、高頻短）、平滑寬度 300 Hz 以下 1/12 oct → 6 kHz 1/2 oct、
+  相位只用多位置向量平均並以 coherence² 加權、相位上限 phase_fmax、預振鈴保護、目標放在量測下方（只削不補）、低音／高音滑桿。
+  缺的是「依頻段縮小修正量」，這次加入：
+- `band_strength`（預設 False）、`bs_f1` 200 Hz、`bs_low` 100%、`bs_f2` 500 Hz、`bs_mid` 50%、`bs_high` 0%。
+  `roomcorr.band_strength_curve(f, a)`：bs_f1 以下 bs_low，對數頻率線性漸變到 bs_f2 的 bs_mid，再漸變到校正上限 fmax 的
+  bs_high（fmax 以上原本就不修）。關閉時回傳 None，什麼都不動。
+  `design_filter`：平滑（與 thd_cap）之後 `corr *= bs`；`excess_phase` 結果也 `phi *= bs`。
+  `Analysis.modal_sections`：每個模態的目標衰減時間依強度內插 `t60 * (tn/t60) ** k`（k=1 原本、k=0 不修，k<1 時只留比 t60 短的段）。
+  報告多一行「分頻段校正：…」。進階設定新卡片「分頻段校正（改善校正後聲音變平）」，說明文字引用 Toole／Dirac。
+  強度 100/100/100 時與關閉逐位元相同（測試）。
+- 目標曲線預設組「暖色下傾」：(20,+4) (40,+3) (80,+2) (200,+1) (500,0) (1k,0) (5k,−2) (10k,−3) (20k,−4)。
+  只是新增一個選項，原本的預設組不變。
+- 沒做的：全通配對 ap_match 是左右配對（Dirac 也認為左右差異會破壞音像），有自己的上限 ap_fmax，不跟分頻段強度連動。
+  轉換頻率沒有自動估算（需要房間容積；報告已有 RT60 粗估）。
+- 測試：`python -m pytest -q tests/test_band_strength.py`（6 項）；bitcheck（std/night × 一般/MIMO/模態、M、auto、auto 候選與文字）全部相同。

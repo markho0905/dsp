@@ -619,6 +619,30 @@ class AdvancedDialog(QDialog):
                                     "（Acourate 的作法）。不耗餘量、不推喇叭。左右用同一個位移量，保留左右平衡。")
         r = row(c, self.tundp, "目標以下、不修正的頻段比例", "目標跨過的凹陷與喇叭自然衰減區的比例；建議 20%。", sub=True)
         follow(self.tund, [r])
+        # ---- added: 分頻段校正 (DRC 平面感改善; default off = original behaviour)
+        c = card("分頻段校正（改善校正後聲音變平）",
+                 "低頻積極修正、中頻適度修正、高頻保留喇叭原本的聲音；預設關閉。")
+        self.bs_on = QCheckBox("依頻段調整校正強度")
+        self.bs_on.setChecked(bool(s.get("band_strength", False)))
+        self.bs_f1 = dsp(60, 1000, s.get("bs_f1", 200.0), " Hz", 10)
+        self.bs_low = dsp(0, 100, s.get("bs_low", 100.0), " %", 5)
+        self.bs_f2 = dsp(100, 5000, s.get("bs_f2", 500.0), " Hz", 50)
+        self.bs_mid = dsp(0, 100, s.get("bs_mid", 50.0), " %", 5)
+        self.bs_high = dsp(0, 100, s.get("bs_high", 0.0), " %", 5)
+        row(c, self.bs_on, help_text="修正量依頻率縮小：幅度、相位修正與模態等化都照同一個比例，不只是把 EQ 增益打折。"
+                                     "全頻都修到很平時，聲音容易變平、變薄、少了深度。轉換頻率以下是房間駐波主導，等化"
+                                     "有效；以上主要是喇叭本身的指向性與反射，量到的峰谷多半換個位置就不同，硬修反而讓好"
+                                     "喇叭變差（Toole）；高頻的相位修正也只在麥克風那一點成立（Dirac）。")
+        rows_bs = [row(c, self.bs_f1, "低頻段上限",
+                       "這個頻率以下照「低頻強度」修正：房間駐波主導的範圍（轉換頻率，一般家用房間約 200–300 Hz）。",
+                       sub=True),
+                   row(c, self.bs_low, "低頻強度", "建議 100%：削掉駐波峰值（深谷仍由「避免填深谷」決定不補）。", sub=True),
+                   row(c, self.bs_f2, "中頻段上限", "從低頻段上限到這裡，強度平順漸變到「中頻強度」；建議 500 Hz。", sub=True),
+                   row(c, self.bs_mid, "中頻強度", "建議 50%：中低頻謹慎修正，避免把厚度削掉。", sub=True),
+                   row(c, self.bs_high, "高頻強度（到校正上限頻率）",
+                       "從中頻段上限到「校正上限頻率」平順漸變到這個值。0%＝高頻保留原本的聲音；可逐步加到 25–50% 比較。",
+                       sub=True)]
+        follow(self.bs_on, rows_bs)
         # ---- added: 自動最佳化 chooses by the weighted overall score
         c = card("自動最佳化（綜合評分）", "按「自動最佳化並套用」時怎麼挑濾波器；預設關閉＝原本只看頻率響應誤差。")
         self.ascore = QCheckBox("用綜合評分挑選濾波器")
@@ -697,7 +721,9 @@ class AdvancedDialog(QDialog):
                                   vba=self.vba.isChecked(), vba_fc=self.vbafc.value(),
                                   env_smooth=self.envs.isChecked(), env_width=(self._envw_orig if self.envw.value() == self._envw_shown
                                              else self.envw.value()),
-                                  target_under=self.tund.isChecked(), target_under_pct=self.tundp.value()))
+                                  target_under=self.tund.isChecked(), target_under_pct=self.tundp.value(),
+                                  band_strength=self.bs_on.isChecked(), bs_f1=self.bs_f1.value(), bs_f2=self.bs_f2.value(),
+                                  bs_low=self.bs_low.value(), bs_mid=self.bs_mid.value(), bs_high=self.bs_high.value()))
         m = self.win.mcfg
         re_an = bool(m.get("mic_minphase", False)) != self.micmp.isChecked()
         m["mic_minphase"], m["sweep_robust"] = self.micmp.isChecked(), self.robust.isChecked()

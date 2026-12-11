@@ -435,6 +435,20 @@ def target_under_shift(f, Ms, tgt_rel, fmin, fmax, below_share=0.2, ppo=48):
     return need
 
 
+def band_strength_curve(f, a):
+    """Added (分頻段校正, DRC 平面感改善): correction strength 0..1 per frequency.  bs_low up to bs_f1 (the room's
+    modal region: correct actively), log-frequency ramp to bs_mid at bs_f2, then to bs_high at the correction limit
+    fmax (keep the speaker's own character in the treble).  None when the option is off (original behaviour)."""
+    if not getattr(a, "band_strength", False):
+        return None
+    f1 = max(float(getattr(a, "bs_f1", 200.0)), 10.0)
+    f2 = max(float(getattr(a, "bs_f2", 500.0)), f1 * 1.01)
+    f3 = max(float(a.fmax), f2 * 1.01)
+    s = np.clip([float(getattr(a, "bs_low", 100.0)), float(getattr(a, "bs_mid", 50.0)),
+                 float(getattr(a, "bs_high", 0.0))], 0.0, 100.0) / 100.0
+    return np.interp(np.log2(np.maximum(f, 1e-3)), np.log2([f1, f2, f3]), s)
+
+
 def design_filter(f, d, fs, nfft, a, common_ref):
     """a.phase_mode: 'mixed' (default) | 'min' (minimum phase only) | 'linear' (zero-phase magnitude correction)."""
     tgt = common_ref + target_db(f, a)
@@ -494,6 +508,9 @@ def design_filter(f, d, fs, nfft, a, common_ref):
     corr = oct_smooth(corr, 1 / 12)
     if thd_cap is not None:                  # strict: smoothing must not pull boost back into high-THD bands
         corr = np.minimum(corr, thd_cap)
+    bs = band_strength_curve(f, a)           # added: 分頻段校正 (off: None, nothing changes)
+    if bs is not None:
+        corr = corr * bs
     band = (f >= a.fmin) & (f <= a.fmax)
     guard.update(bass_hz=f_guard, conf_used=w_conf is not None,
                  conf_low=float(np.mean(w_conf[band] < 0.99)) if w_conf is not None and band.any() else 0.0,
@@ -510,6 +527,8 @@ def design_filter(f, d, fs, nfft, a, common_ref):
         h = np.roll(irfft(np.exp(logm), nfft), a.taps // 2)
     else:
         phi = excess_phase(f, d, fs, nfft, a) if (a.phase_fmax > 0 and mode != "min") else np.zeros_like(f)
+        if bs is not None:                   # added: the phase correction follows the same per-band strength
+            phi = phi * bs
         mph = minphase_phase(logm, nfft)
         lag = int(a.delay_ms * 1e-3 * fs)
 
