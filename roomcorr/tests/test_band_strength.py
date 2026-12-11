@@ -1,0 +1,87 @@
+"""分頻段校正 (DRC 平面感改善): per-band correction strength for magnitude, phase and modal EQ; default off."""
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import roomcorr as R  # noqa: E402
+import roomcorr_analysis as A  # noqa: E402
+
+FS = 48000
+ON = dict(band_strength=True, bs_f1=200.0, bs_f2=500.0, bs_low=100.0, bs_mid=50.0, bs_high=0.0)
+
+
+@pytest.fixture(scope="module")
+def an():
+    import mimo_selftest as S
+    return A.Analysis(S.build_session(FS, 3), {}, FS)
+
+
+def design(an, **kw):
+    return an.design(A.params_from_settings(dict(A.slot_settings("std"), **kw)))
+
+
+def test_curve_shape():
+    p = A.params_from_settings(dict(A.slot_settings("std"), fmax=5000.0, **ON))
+    f = np.array([20.0, 100.0, 200.0, 316.2, 500.0, 1581.0, 5000.0, 10000.0])
+    s = R.band_strength_curve(f, p)
+    assert np.allclose(s[:3], 1.0) and abs(s[4] - 0.5) < 1e-9 and np.allclose(s[6:], 0.0)
+    assert np.all(np.diff(s) <= 1e-12)                          # never rises with frequency
+    assert R.band_strength_curve(f, A.params_from_settings(A.slot_settings("std"))) is None
+
+
+def test_off_and_full_strength_are_unchanged(an):
+    base = design(an)
+    off = design(an, **dict(ON, band_strength=False))
+    full = design(an, **dict(ON, bs_low=100.0, bs_mid=100.0, bs_high=100.0))
+    for c in "LR":
+        assert np.array_equal(base.h[c], off.h[c])
+        assert np.array_equal(base.h[c], full.h[c])
+    mb, mf = design(an, modal=True), design(an, modal=True, **dict(ON, bs_mid=100.0, bs_high=100.0))
+    for c in "LR":
+        assert np.array_equal(mb.h[c], mf.h[c])
+
+
+def test_low_band_kept_high_band_reduced(an):
+    off, on = design(an), design(an, **ON)
+    f = an.f
+    lo = (f >= 30) & (f <= 150)
+    hi = (f >= 1500) & (f <= 4000)
+    for c in "LR":
+        c0, c1 = off.info[c]["corr"], on.info[c]["corr"]
+        assert np.allclose(c0[lo], c1[lo])                      # 100% below 200 Hz: same correction
+        assert np.max(np.abs(c1[hi])) <= 0.35 * np.max(np.abs(c0[hi])) + 1e-9
+        assert np.max(np.abs(c0[hi])) > 0.3                     # there was something to reduce
+        p0, p1 = off.info[c]["phi"], on.info[c]["phi"]
+        ph = (f >= 260) & (f <= 380)
+        assert np.max(np.abs(p1[ph])) < np.max(np.abs(p0[ph])) * 0.95   # phase correction follows the strength
+
+
+def test_modal_depth_scaled(an):
+    full = design(an, modal=True)
+    half = design(an, modal=True, **dict(ON, bs_low=50.0))
+    if not full.modal_used:
+        pytest.skip("synthetic room has no modal sections")
+    for c, mu in full.modal_used.items():
+        h = {round(f0, 3): (t60, tn) for f0, t60, tn in mu["modes"]}
+        for f0, t60, tk in half.modal_used.get(c, {"modes": []})["modes"]:
+            t60_, tn = h[round(f0, 3)]
+            assert tn < tk < t60_ and abs(np.log(tk / t60_) - 0.5 * np.log(tn / t60_)) < 1e-6
+
+
+def test_warm_preset_and_report(an):
+    pts = A.target_points_from(dict(A.slot_settings("std"), preset="暖色下傾", points=None))
+    assert pts == [(20, 4), (40, 3), (80, 2), (200, 1), (500, 0), (1000, 0), (5000, -2), (10000, -3), (20000, -4)]
+    on = design(an, **ON)
+    assert any(x.startswith("分頻段校正：") for x in an.design_text(on))
+    assert not any(x.startswith("分頻段校正：") for x in an.design_text(design(an)))
+
+
+def test_auto_keeps_band_settings(an):
+    s = dict(A.slot_settings("std"), **ON)
+    cand, lines, ds = A.auto_settings(an, s, 0.5)
+    for k, v in ON.items():
+        assert cand[k] == v
+    assert getattr(ds.params, "band_strength", False)
