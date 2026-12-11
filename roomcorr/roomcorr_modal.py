@@ -36,6 +36,19 @@ def _lf_decay(ir, fs, t_start=0.030, t_len=0.70):
     return y[off:]
 
 
+def _amplitudes(z, y, max_growth=1e6):
+    """Least-squares amplitudes of the poles z for the samples y.  A pole that grows by more than max_growth over the
+    segment (|z| ** N; only a noise term, never a mode) would make every other column negligible in the solve and
+    zero all the real modes' amplitudes, so such poles are left out of the fit (amplitude 0; _pencil drops them)."""
+    N = len(y)
+    grow = N * np.log(np.abs(z) + 1e-300) > np.log(max_growth)
+    amp = np.zeros(len(z), complex)
+    zz = z[~grow]
+    Zm = np.vander(zz, N, increasing=True).T
+    amp[~grow] = np.linalg.lstsq(Zm, y.astype(complex), rcond=None)[0]
+    return amp
+
+
 def _pencil(y, fs, order):
     """Matrix-pencil damped-sinusoid fit.  Returns (f Hz, sigma 1/s, amplitude) for positive-frequency poles."""
     N = len(y)
@@ -44,8 +57,7 @@ def _pencil(y, fs, order):
     _, _, Vh = np.linalg.svd(Y, full_matrices=False)
     V = Vh[:order].conj().T
     z = np.linalg.eigvals(np.linalg.pinv(V[:-1]) @ V[1:])
-    Zm = np.vander(z, N, increasing=True).T
-    amp = np.linalg.lstsq(Zm, y.astype(complex), rcond=None)[0]
+    amp = _amplitudes(z, y)
     f = np.angle(z) * fs / (2 * np.pi)
     sig = -np.log(np.abs(z) + 1e-300) * fs
     keep = (f > 0) & (sig > 0)

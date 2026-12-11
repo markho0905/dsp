@@ -185,6 +185,17 @@ class Session:
         self.meta["fs"] = int(fs)
         self._save_meta()
 
+    def recorded_rate(self):
+        """Sample rate of the measurements already in this session (None when it has none).  Every file of a session
+        must share one rate: the time anchors are kept in samples and load() returns a single fs."""
+        files = sorted(glob.glob(os.path.join(self.root, "meas", "*_*.npz"))
+                       + glob.glob(os.path.join(self.root, "both", "LR_*.npz")))
+        if not files:
+            return None
+        if self.meta.get("fs"):
+            return int(self.meta["fs"])
+        return int(np.load(files[0])["fs"])
+
     def delete(self, kind, pos):
         if self.has(kind, pos):
             os.remove(self.path(kind, pos))

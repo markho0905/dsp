@@ -317,10 +317,27 @@ class BassOptimizer:
         return x
 
 
+def oct_smooth_grid(f, x, width):
+    """Fractional-octave average of x on any increasing frequency grid f (R.oct_smooth assumes the plain rfft grid,
+    index = frequency; on a log-spaced grid it smoothed by index instead of by octave)."""
+    f = np.asarray(f, float)
+    c = np.concatenate(([0.0], np.cumsum(x)))
+    lo = np.searchsorted(f, f * 2 ** (-width / 2), side="left")
+    hi = np.maximum(np.searchsorted(f, f * 2 ** (width / 2), side="right"), lo + 1)
+    return (c[hi] - c[lo]) / (hi - lo)
+
+
+def bass_eq_full(e, f, f_full, fade_oct=0.5):
+    """bass_eq result (dB on its grid f) on the full rfft grid: unchanged inside f, then faded to 0 dB over fade_oct
+    octaves outside it instead of stepping straight to 0 dB at the band edges."""
+    g = R.band_weight(f_full, f[0], f[-1], fade_oct, fade_oct)
+    return np.interp(f_full, f, e) * g
+
+
 def bass_eq(Hsum_p, f, tgt_db, fmin, fmax, max_boost=3.0, max_cut=12.0, width=1 / 6):
     """Common minimum-phase EQ (dB on grid f) flattening the position-averaged response of the optimised subs."""
     p = np.mean(np.abs(Hsum_p) ** 2, axis=0)
-    m = 10 * np.log10(R.oct_smooth(p, width) + TINY)
+    m = 10 * np.log10(oct_smooth_grid(f, p, width) + TINY)
     err = tgt_db - m
     err -= np.median(err[(f >= fmin) & (f <= fmax)])
     g = R.band_weight(f, fmin, fmax, 0.5, 0.5)
