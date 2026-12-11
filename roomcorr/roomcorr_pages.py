@@ -1416,7 +1416,7 @@ class BassPage(QWidget):
             bs = R.band_strength_curve(self.opt.f, A.params_from_settings(w.cur))   # 分頻段校正 (None: off)
             if bs is not None:
                 e = e * bs
-            eq = D.minphase(10 ** (np.interp(f_full, self.opt.f, e, left=0.0, right=0.0) / 20), nfft)
+            eq = D.minphase(10 ** (D.bass_eq_full(e, self.opt.f, f_full) / 20), nfft)
         G = self.opt.dense_G(self.x, f_full, eq)
         meas, _, _ = w.session.load()
         align, trim = dict(delay_ms=0.0, polarity=1, score=float("nan")), 0.0

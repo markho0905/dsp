@@ -240,8 +240,10 @@ class AudioDialog(QDialog):
             w.start_audio()
         self.refresh()
 
-    def apply(self):
+    def apply(self, restart=True):
         a = self.win.acfg
+        stream = ("in", "out", "rate", "block")
+        before = {k: a.get(k) for k in stream}
         a.update({"in": self.cb_in.currentText(), "out": self.cb_out.currentText(), "rate": self.cb_rate.currentData(),
                   "block": self.cb_block.currentData(), "match": self.match.isChecked(), "trim": self.trim.value(),
                   "engine": self.cb_engine.currentData(), "camilla_bin": self.cam_bin.text().strip()})
@@ -250,10 +252,13 @@ class AudioDialog(QDialog):
         self.win.engine.gain_db = a["trim"] / 10
         self.win.engine.ch_gain_db = [a.get("trim_l", 0) / 10, a.get("trim_r", 0) / 10]
         self.win.save_cfg()
+        # 取樣率／緩衝／裝置改了而音訊正在播：重新開啟串流，否則串流還是舊的設定，之後重新載入的濾波器卻是新取樣率的
+        if restart and self.win.engine.running and any(a.get(k) != before[k] for k in stream):
+            self.win.start_audio()
         self.win.update_device_card()
 
     def toggle(self):
-        self.apply()
+        self.apply(restart=False)
         if self.win.engine.running:
             self.win.engine.stop()
         else:
@@ -1642,6 +1647,13 @@ class MainWindow(QMainWindow):
             for x in every:
                 s.delete(*x)
             queue = every
+        rate, had = int(self.mcfg["rate"]), s.recorded_rate()
+        if had is not None and had != rate:
+            QMessageBox.warning(self, "取樣率不同",
+                                f"「{s.name}」裡的量測是用 {had} Hz 測的，現在的測量設定是 {rate} Hz。"
+                                "同一次量測混用取樣率會讓時間對齊和分析出錯。\n\n"
+                                f"請到「測量設定…」把取樣率改回 {had} Hz，或按「新量測…」用 {rate} Hz 重新量測。")
+            return
         if QMessageBox.warning(self, "開始測量", "掃頻會以目前放大器音量播放。請先把音量調低，並讓房間保持安靜。繼續？",
                                QMessageBox.Ok | QMessageBox.Cancel) != QMessageBox.Ok:
             return
@@ -2066,10 +2078,27 @@ def _quit_on_signals(app):
     app._sig_timer = t
 
 
+def single_instance_lock(path=None, wait_ms=5000):
+    """Added: one RoomCorr at a time (two copies would both open the audio devices and write the same settings and
+    measurements).  Returns the held lock, or None when another RoomCorr still holds it after wait_ms (the update
+    launchers quit the old copy and start the new one at once, so a copy that is just closing is waited for).
+    A lock left by a copy that crashed or was killed is taken over (QLockFile checks the process)."""
+    from PySide6.QtCore import QLockFile
+    path = path or os.path.join(APP_DIR, "roomcorr.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lock = QLockFile(path)
+    lock.setStaleLockTime(0)
+    return lock if lock.tryLock(int(wait_ms)) else None
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("roomcorr")
     _install_crash_log()
+    lock = single_instance_lock()
+    if lock is None:
+        QMessageBox.information(None, "RoomCorr", "RoomCorr 已經開著了（在選單列圖示裡）。")
+        return
     app.setStyleSheet(STYLE)
     app.setQuitOnLastWindowClosed(False)
     app.aboutToQuit.connect(lambda: w.engine.stop())

@@ -468,11 +468,13 @@ class FirToolTab(QWidget):
             self.t_aud.start(400)
 
     # ---- live audition (A/B with the global Bypass / B key)
-    def chain_firs(self):
+    def chain_firs(self, fs=None):
+        """The chain as one FIR per channel, designed at fs (default: the playback rate)."""
+        fs = self.fs() if fs is None else int(fs)
         out = {}
         for c in "LR":
             blocks = FO.chain_for(self.chain, c)
-            out[c] = D.chain_fir(blocks, self.fs(), self.taps())[0] if blocks else None
+            out[c] = D.chain_fir(blocks, fs, self.taps())[0] if blocks else None
         return out
 
     def push_audition(self):
@@ -629,6 +631,7 @@ class FirToolTab(QWidget):
                                 "（原檔會備份成 .bak）") != QMessageBox.Yes:
             return
         h = self.chain_firs()
+        by_fs = {self.fs(): h}                 # the profile's files may be at another rate than playback
         files = {}
         meta = os.path.join(folder, "profile.json")
         if os.path.exists(meta):
@@ -649,7 +652,9 @@ class FirToolTab(QWidget):
             fs, x = wavfile.read(path)
             if x.dtype.kind == "i":
                 x = x / float(np.iinfo(x.dtype).max)
-            y = signal.fftconvolve(x.astype(float), h[ch])
+            if fs not in by_fs:                # design the chain at the file's own rate (same blocks, same Hz)
+                by_fs[fs] = self.chain_firs(fs)
+            y = signal.fftconvolve(x.astype(float), by_fs[fs][ch])
             wavfile.write(path, fs, y.astype(np.float32))
         self.stop_audition()
         self.live = True
