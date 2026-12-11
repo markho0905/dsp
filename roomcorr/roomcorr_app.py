@@ -621,7 +621,8 @@ class AdvancedDialog(QDialog):
         follow(self.tund, [r])
         # ---- added: 分頻段校正 (DRC 平面感改善; default off = original behaviour)
         c = card("分頻段校正（改善校正後聲音變平）",
-                 "低頻積極修正、中頻適度修正、高頻保留喇叭原本的聲音；預設關閉。")
+                 "低頻積極修正、中頻適度修正、高頻保留喇叭原本的聲音。預設開啟：所有濾波器設計（幅度、相位、模態、"
+                 "MIMO、相位工具、低音砲 EQ、FIR 工具）與自動最佳化都依此運作；取消勾選＝原本的全頻等強度校正。")
         self.bs_on = QCheckBox("依頻段調整校正強度")
         self.bs_on.setChecked(bool(s.get("band_strength", False)))
         self.bs_f1 = dsp(60, 1000, s.get("bs_f1", 200.0), " Hz", 10)
@@ -1154,6 +1155,9 @@ class MainWindow(QMainWindow):
         self.export_cfg.update(json.loads(c.value("export_cfg", "{}") or "{}"))
         saved = json.loads(c.value("slot_settings", "{}") or "{}")
         self.settings = {sid: A.slot_settings(sid, saved.get(sid)) for sid, _ in A.SLOTS}
+        if A.enable_band_strength_once(self.settings, c.value("band_strength_default", False, bool)):
+            c.setValue("band_strength_default", True)             # owner request 2026-12-11: done once per install,
+            c.setValue("slot_settings", json.dumps(self.settings))  # afterwards the user's own choice is kept
         self.slot = c.value("slot", "std")
         if self.slot not in self.settings:
             self.slot = "std"
