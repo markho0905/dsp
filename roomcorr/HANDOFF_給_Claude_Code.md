@@ -316,3 +316,23 @@
 - 沒做的：全通配對 ap_match 是左右配對（Dirac 也認為左右差異會破壞音像），有自己的上限 ap_fmax，不跟分頻段強度連動。
   轉換頻率沒有自動估算（需要房間容積；報告已有 RT60 粗估）。
 - 測試：`python -m pytest -q tests/test_band_strength.py`（6 項）；bitcheck（std/night × 一般/MIMO/模態、M、auto、auto 候選與文字）全部相同。
+
+### 分頻段校正改為預設開啟，所有設計路徑與自動最佳化都依此運作（2026-12-11，使用者明確要求，改變了舊行為）
+- 使用者：「所有濾波器的設計跟自動最佳化都要按照這方式去運作」。所以 `BASE_SETTINGS.band_strength=True`，
+  `params_from_settings` 缺鍵時也當開啟。進階設定的勾選框保留：取消勾選＝原本的全頻等強度校正。
+- 舊安裝的一次性遷移：`MainWindow.load_cfg` 呼叫 `A.enable_band_strength_once(settings, done)`，QSettings 旗標
+  `band_strength_default` 未設時把三個模式都打開並立刻寫回；之後尊重使用者在進階設定的選擇。
+  （匯出的設定檔不會自動改；頂列會顯示「尚未套用」，要按匯出／試聽才聽得到。）
+- 各路徑（`R.band_strength_curve` 回傳 None＝關閉時全部原封不動）：
+  - 幅度／相位 `design_filter`、模態 `modal_sections`：上一段已有。
+  - MIMO `_mimo`：MIMO 頻段權重 w 乘上強度（支援喇叭與主喇叭修正量一起縮小）。
+  - 相位工具 `phase_stage`：分頻相位與左右全通配對用「強度 × 量到的 excess phase」去擬合；VBA 強度 g 乘上 vba_fc 處的強度。
+  - 低音砲 EQ（低頻控制頁 `bass_eq` 的結果）乘上強度（預設 200 Hz 以下 100% → 不變）。
+  - FIR 工具：`A.band_model_args(an, ds)` → `FO.Model(tgt_ch=, wband=)`。每聲道目標＝量測＋強度×(目標−量測)
+    （設計想要的結果），EQ 搜尋權重乘上強度，所以一鍵最佳化不會把刻意保留的高頻又用 PEQ 補回去；
+    偏差指標也對這個目標算。畫面上的「目標」線仍是使用者的目標曲線。`_cost` 分母加 1e-30 下限（強度全 0 時）。
+  - `auto_settings`：每組候選本來就沿用使用者的分頻段設定；評分改為對「量測＋強度×(目標−量測)」算誤差
+    （保留原本聲音的頻段不算誤差），綜合評分模式的 Model 也用同一個目標；報告多一行。
+- bitcheck（`band_strength=False` vs main e2d827b）：std/night × 一般/MIMO/模態/相位工具/線性相位 的濾波器、交叉濾波器、
+  報告文字，M，FIR 工具 optimise 的鏈與指標，auto 與 auto_score 的結果／候選／文字 —— 38 項全部相同。
+- 測試：`tests/test_band_strength.py`（10 項：預設開、一次性遷移、強度 100% ＝關閉、MIMO、FIR 工具、auto 評分…）。

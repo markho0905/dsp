@@ -397,6 +397,7 @@ def phase_stage(an, p, hs, hx, nfft):
     cal = (lambda f, n: cal_response(an, f, n, getattr(an, "cal_minphase", False))) if an.cal is not None else None
     pre_db = float(getattr(p, "ap_pre_db", -30.0))
     peak_ms = {c: filter_peak(hs[c], p, fs) / fs * 1000 for c in "LR"}
+    bsg = R.band_strength_curve(GRID, p)    # 分頻段校正: each tool corrects strength x the measured deviation (None: off)
 
     def drive(ch, fn):
         hs[ch] = fn(hs[ch])
@@ -410,6 +411,8 @@ def phase_stage(an, p, hs, hx, nfft):
     if getattr(p, "xo_phase", False):
         for ch in "LR":
             ep, cons = channel_excess(irs(ch), fs, 40.0, cal, h=hs[ch], consistency=True)
+            if bsg is not None:
+                ep = ep * bsg
             sec, r0, r1 = crossover_fit(GRID, ep, fs, float(getattr(p, "xo_hz", 0.0)), weight=cons ** 2)
             if sec is None or r0 < 10.0 or r1 > 0.7 * r0:
                 info["log"].append(f"{'左' if ch == 'L' else '右'}：沒有找到可修正的分頻相位（殘差 {r0:.0f}°）")
@@ -435,6 +438,10 @@ def phase_stage(an, p, hs, hx, nfft):
             if v is None:
                 info["log"].append(f"{'左' if ch == 'L' else '右'}：VBA 沒有改善低頻餘音，未使用")
                 continue
+            if bsg is not None:
+                k = float(R.band_strength_curve(np.array([float(v["fc"])]), p)[0])
+                if k < 1.0:
+                    v = dict(v, g=float(v["g"]) * k)
             g = vba_fir(v, fs, taps)
             drive(ch, lambda h, g=g: fftconvolve(h, g)[:taps])
             info["vba"][ch] = v
@@ -446,6 +453,8 @@ def phase_stage(an, p, hs, hx, nfft):
         for c in "LR":
             w = 500.0 if (c == "L" or getattr(p, "ap_same_win", True)) else 1000.0    # default: both 500 ms
             ep[c], cons[c] = channel_excess(irs(c), fs, w, cal, h=hs[c], consistency=True)
+            if bsg is not None:
+                ep[c] = ep[c] * bsg
         ring = min(25.0, 0.8 * min(peak_ms.values()))
         allow_rev = bool(getattr(p, "ap_rev", True)) and ring >= 3.0
         r = match_lr(GRID, ep["L"], ep["R"], fs, f_lo=max(40.0, p.fmin), f_hi=float(getattr(p, "ap_fmax", 2000.0)),

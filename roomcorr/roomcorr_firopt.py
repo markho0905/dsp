@@ -47,7 +47,9 @@ def _biquad_db(kind, fc, q, g, fs, f):
 class Model:
     """Everything the FIR tool needs to draw and optimise quickly, on a log-frequency grid."""
 
-    def __init__(self, an, hbase, tgt_rel, fs, fmax=20000.0, n=480, hx=None):
+    def __init__(self, an, hbase, tgt_rel, fs, fmax=20000.0, n=480, hx=None, tgt_ch=None, wband=None):
+        """tgt_ch / wband (分頻段校正, optional, on the an.f grid): per-channel target the optimiser and the deviation
+        metrics use instead of tgt_rel, and a 0..1 weight per frequency for the EQ search.  None = original."""
         self.an, self.fs = an, fs
         self.hbase = {c: np.asarray(hbase[c], float) for c in "LR"}
         self.hx = {k: np.asarray(v, float) for k, v in (hx or {}).items()}     # MIMO cross filters: "LR", "RL"
@@ -55,6 +57,8 @@ class Model:
         self.fg = fg = np.geomspace(15.0, min(20000.0, an.fs / 2 * 0.95), n)
         self.fmax = float(fmax)
         self.tgt = np.interp(fg, f, tgt_rel)
+        self.tgt_ch = {c: np.interp(fg, f, tgt_ch[c]) for c in "LR"} if tgt_ch is not None else None
+        self.wband = np.interp(fg, f, wband) if wband is not None else None
         F = {c: rfft(self.hbase[c], an.nfft) for c in "LR"}
         Fx = {k: rfft(v, an.nfft) for k, v in self.hx.items()}
         self.base, self.spread, self.center = {}, {}, {}
@@ -73,7 +77,7 @@ class Model:
             dbs = np.array([10 * np.log10(np.interp(fg, f, _box_smooth(f, p, 1 / 6)) + TINY) for p in P])
             self.spread[c] = dbs.std(axis=0) if len(dbs) > 1 else np.zeros(n)
             mid = (fg >= 200) & (fg <= 2000)
-            offs.append(np.median(self.base[c][mid] - self.tgt[mid]))
+            offs.append(np.median(self.base[c][mid] - self.tgt_for(c)[mid]))
         off = float(np.mean(offs))                      # one common offset keeps the real L/R level difference
         for c in "LR":
             self.base[c] = self.base[c] - off
@@ -112,6 +116,10 @@ class Model:
             med = float(np.median(d[lowb])) or 1.0
             self.decay_w = np.where(fg < 500, np.clip(d / med, 1.0, 3.0), 1.0)
             self.decay_ms = d
+
+    def tgt_for(self, c):
+        """Target of channel c: the per-band intended response (分頻段校正) or the common target curve."""
+        return self.tgt if self.tgt_ch is None else self.tgt_ch[c]
 
     def source_ir(self, c):
         """Predicted IR at the centre for source c through the current filters (own speaker + MIMO support)."""
@@ -155,7 +163,7 @@ class Model:
 
         def rms(ch, lo, hi):
             s = (fg >= lo) & (fg <= min(hi, self.fmax))
-            e = self.mag(ch, chain)[s] - self.tgt[s]
+            e = self.mag(ch, chain)[s] - self.tgt_for(ch)[s]
             return float(np.sqrt(np.mean((e - np.mean(e)) ** 2)))
         for c in "LR":
             out[f"rms_lo_{c}"], out[f"rms_mid_{c}"], out[f"rms_hi_{c}"] = rms(c, 20, 200), rms(c, 200, 2000), rms(c, 2000, 20000)
@@ -228,6 +236,8 @@ def _weights(m, ch, o):
         w = w * np.where((fg >= 300) & (fg <= 4000), 1.6, 1.0)
     if o.decay:
         w = w * m.decay_w
+    if m.wband is not None:                                     # 分頻段校正: the kept-as-is band is not chased
+        w = w * m.wband
     return w
 
 
@@ -237,7 +247,7 @@ def _band(m, ch, o):
     if o.fmin:
         fmin = o.fmin
     else:                                                       # natural low-frequency roll-off: don't chase it
-        e = m.base[ch] - m.tgt
+        e = m.base[ch] - m.tgt_for(ch)
         lowb = fg < 120
         k = np.where(lowb & (e > -8))[0]
         fmin = max(18.0, float(fg[k[0]]) if len(k) else 20.0)
@@ -246,7 +256,7 @@ def _band(m, ch, o):
 
 def _cost(e, w, sel, dip=0.35):
     ee = np.where(e > 0, e, dip * e)
-    return float(np.sum((w * ee * ee)[sel]) / np.sum(w[sel]))
+    return float(np.sum((w * ee * ee)[sel]) / max(float(np.sum(w[sel])), 1e-30))   # (all-zero weight: 分頻段 0%)
 
 
 def _peq_db(p, m):
@@ -265,6 +275,7 @@ def optimise(m, chain0, o, prog=lambda s: None):
         w = _weights(m, c, o)
         sel, fmin, fmax = _band(m, c, o)
         base = m.mag(c, chain)
+        tgt = m.tgt_for(c)
         peqs = []
 
         def total(ps):
@@ -272,11 +283,11 @@ def optimise(m, chain0, o, prog=lambda s: None):
             for p in ps:
                 y = y + _peq_db(p, m)
             return y
-        cur = _cost(total(peqs) - m.tgt, w, sel)
+        cur = _cost(total(peqs) - tgt, w, sel)
         c0 = cur
         done = np.zeros(len(fg), bool)          # regions where a boost already hit the cap: a dip we cannot fill
         for k in range(o.n_peq):
-            e = total(peqs) - m.tgt
+            e = total(peqs) - tgt
             es = _box_smooth(fg, e, 1 / 6)
             score = np.where(sel & ~done, w * np.where(es > 0, es, 0.35 * es) * np.abs(es), 0)
             j = int(np.argmax(np.abs(score)))
@@ -297,7 +308,7 @@ def optimise(m, chain0, o, prog=lambda s: None):
             bounds = [(max(fmin, fc0 / 1.4), min(fmax, fc0 * 1.4)), (0.3, qmax), (-o.max_cut, o.max_boost)]
 
             def fobj(p):
-                return _cost(total(peqs + [p]) - m.tgt, w, sel)
+                return _cost(total(peqs + [p]) - tgt, w, sel)
             r = optimize.minimize(fobj, [fc0, min(q0, qmax), g0], bounds=bounds, method="L-BFGS-B",
                                   options=dict(maxiter=60))
             if r.fun < cur * 0.985:
@@ -313,7 +324,7 @@ def optimise(m, chain0, o, prog=lambda s: None):
             for p in peqs:
                 bnd += [(max(fmin, p[0] / 1.25), min(fmax, p[0] * 1.25)), (0.3, 12.0 if p[0] < o.f_iir else 4.0),
                         (-o.max_cut, o.max_boost)]
-            r = optimize.minimize(lambda x: _cost(total(list(x.reshape(-1, 3))) - m.tgt, w, sel), x0, bounds=bnd,
+            r = optimize.minimize(lambda x: _cost(total(list(x.reshape(-1, 3))) - tgt, w, sel), x0, bounds=bnd,
                                   method="L-BFGS-B", options=dict(maxiter=120))
             if r.fun <= cur:
                 peqs, cur = [list(p) for p in r.x.reshape(-1, 3)], r.fun
