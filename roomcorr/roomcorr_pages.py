@@ -621,7 +621,9 @@ class TargetPage(QWidget):
         c = Card("預設與自訂")
         self.radios = {}
         for name, sub in (("平坦", "全頻段回到同一水平"), ("低頻增強", "低頻緩緩抬升，聲音更厚實"),
-                          ("高頻柔和", "高頻緩緩下降，更耐聽"), ("自訂", "調整低頻、高頻傾斜與上限頻率")):
+                          ("高頻柔和", "高頻緩緩下降，更耐聽"),
+                          ("暖色下傾", "20 Hz +4 dB 緩降到 500 Hz，5 kHz 起緩降到 −4 dB；避免校正後聲音變平、變薄"),
+                          ("自訂", "調整低頻、高頻傾斜與上限頻率")):
             r = RadioCard(name, sub)
             r.clicked.connect(lambda _=False, n=name: self.pick(n))
             c.v.addWidget(r)
@@ -1411,6 +1413,9 @@ class BassPage(QWidget):
         if c["eq"]:
             Y = self.opt.combined(self.x)
             e = D.bass_eq(Y, self.opt.f, np.interp(self.opt.f, f_full, self.lift), 20.0, 200.0)
+            bs = R.band_strength_curve(self.opt.f, A.params_from_settings(w.cur))   # 分頻段校正 (None: off)
+            if bs is not None:
+                e = e * bs
             eq = D.minphase(10 ** (np.interp(f_full, self.opt.f, e, left=0.0, right=0.0) / 20), nfft)
         G = self.opt.dense_G(self.x, f_full, eq)
         meas, _, _ = w.session.load()

@@ -28,6 +28,8 @@ PRESET_POINTS = {
     "平坦": FLAT_PTS,
     "低頻增強": [(20, 5), (50, 5), (100, 3), (200, 1), (500, 0), (1000, 0), (20000, 0)],
     "高頻柔和": [(20, 0), (1000, 0), (3000, -0.5), (6000, -1.5), (10000, -2.5), (20000, -4)],
+    # added: warm down-tilt starting point (DRC 平面感改善: not a flat in-room target)
+    "暖色下傾": [(20, 4), (40, 3), (80, 2), (200, 1), (500, 0), (1000, 0), (5000, -2), (10000, -3), (20000, -4)],
 }
 SLOTS = [("std", "標準"), ("night", "夜間"), ("movie", "電影")]
 BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.0, fmin=25.0, points=None,
@@ -51,7 +53,10 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      ap_match=False, ap_q=10.0, ap_rev=True, ap_pre_db=-30.0, ap_fmax=2000.0,
                      ap_same_win=True,
                      # ---- Acourate-inspired magnitude design (all default to "off")
-                     env_smooth=False, env_width=1 / 6, target_under=False, target_under_pct=20.0)
+                     env_smooth=False, env_width=1 / 6, target_under=False, target_under_pct=20.0,
+                     # ---- 分頻段校正 (DRC 平面感改善).  Added default-off on 2026-12-10; on 2026-12-11 the owner asked that
+                     # every filter design and the auto optimisation work this way, so it now defaults to on
+                     band_strength=True, bs_f1=200.0, bs_f2=500.0, bs_low=100.0, bs_mid=50.0, bs_high=0.0)
 
 # 校正強度（DRC minimal/soft/normal/strong 的概念：時間視窗長度決定校正看到多少房間殘響）
 #   mag = 幅度用的頻率相依視窗 (cycles, tmax s)；ep = 相位用的較短視窗 (cycles, tmax s)；post = 濾波器後振鈴截斷 (cycles)
@@ -71,6 +76,17 @@ def slot_settings(slot, saved=None):
     if saved:
         d.update(saved)
     return d
+
+
+def enable_band_strength_once(settings, done):
+    """One-time switch of every mode to 分頻段校正 (owner request 2026-12-11: all filter design and the auto optimisation
+    work per band).  Saved settings from before carry band_strength False or no key; once `done` is set the user's
+    own choice in 進階設定 is kept.  Returns True when it changed the settings (caller stores them and the flag)."""
+    if done:
+        return False
+    for st in settings.values():
+        st["band_strength"] = True
+    return True
 
 
 def target_points_from(s):
@@ -130,7 +146,10 @@ def _extra_params(s):
                 ap_fmax=float(s.get("ap_fmax", 2000.0)), ap_same_win=bool(s.get("ap_same_win", True)),
                 env_smooth=bool(s.get("env_smooth", False)), env_width=float(s.get("env_width", 1 / 6)),
                 target_under=bool(s.get("target_under", False)),
-                target_under_pct=float(s.get("target_under_pct", 20.0)))
+                target_under_pct=float(s.get("target_under_pct", 20.0)),
+                band_strength=bool(s.get("band_strength", True)), bs_f1=float(s.get("bs_f1", 200.0)),
+                bs_f2=float(s.get("bs_f2", 500.0)), bs_low=float(s.get("bs_low", 100.0)),
+                bs_mid=float(s.get("bs_mid", 50.0)), bs_high=float(s.get("bs_high", 0.0)))
 
 
 def rt60(ir, fs):
@@ -301,6 +320,16 @@ class Analysis:
         modes = [m for m in self.modes_ch.get(ch, []) if p.fmin * 0.8 <= m["f"] <= fmax]
         irs = {f"{ch}{q}": np.asarray(self.meas[ch][q], float) for q in sorted(self.meas[ch])}
         secs, used = MO.plan(modes, self.fs, ch, tgt, irs=irs)
+        bs = R.band_strength_curve(np.array([u[0] for u in used], float), p) if used else None
+        if bs is not None and np.any(bs < 1.0):   # added: 分頻段校正 also scales the modal (time-domain) correction
+            secs, used2 = [], []
+            for (f0, t60, tn), k in zip(used, bs):
+                # decay target interpolated on a log scale: k=1 -> tn (unchanged), k=0 -> t60 (section dropped)
+                tk = tn if k >= 1.0 else t60 * (tn / t60) ** float(k)
+                if tk < t60 * 0.999:
+                    secs.append(MO.section(f0, t60, tk, self.fs))
+                    used2.append((f0, t60, tk))
+            used = used2
         return secs, used, tgt
 
     # ---- static report (independent of target)
@@ -389,6 +418,9 @@ class Analysis:
         k1 = int(np.searchsorted(f, fm * 2.0)) + 1
         fk = f[:k1]
         w = R.band_weight(fk, p.fmin, fm, 0.5, 0.75)
+        bsk = R.band_strength_curve(fk, p)          # 分頻段校正: the MIMO contribution follows the per-band strength
+        if bsk is not None:
+            w = w * bsk
         lat = (p.taps // 2 / fs) if getattr(p, "phase_mode", "mixed") == "linear" else p.delay_ms * 1e-3
         strength = float(np.clip(getattr(p, "mimo_support", 1.0), 0.0, 1.0))
         H = {c: np.stack([q["H" + c][:k1] for q in prs]) for c in "LR"}              # M x K
@@ -770,6 +802,9 @@ class Analysis:
         if getattr(p, "env_smooth", False):
             out.append(f"包絡平滑：量測曲線改用追峰、跨谷的包絡（寬度 {getattr(p, 'env_width', 1 / 3):.2f} 倍頻程），"
                        "只削峰、不去補隨位置變化的凹陷")
+        if getattr(p, "band_strength", False):
+            out.append(f"分頻段校正：{p.bs_f1:.0f} Hz 以下 {p.bs_low:.0f}%，到 {p.bs_f2:.0f} Hz 漸變為 {p.bs_mid:.0f}%，"
+                       f"到校正上限 {p.fmax / 1000:g} kHz 漸變為 {p.bs_high:.0f}%（幅度、相位與模態等化都依此比例）")
         if getattr(ds, "under", None) is not None:
             f = self.f
             lg = np.geomspace(max(p.fmin, 10.0), min(p.fmax, f[-1]), 400)
@@ -912,9 +947,12 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
                 best, score_best = (cost, cand, ds), parts
             continue
         cost, used = 0.0, 0.0
+        bs = R.band_strength_curve(f, ds.params)     # 分頻段校正: judged against the per-band intended response
         for ch in "LR":
             r = ds.per[ch]
             tgt = ds.tgt_rel
+            if bs is not None:                       # (high band kept as measured is not an error)
+                tgt = r["before"] + bs * (tgt - r["before"])
             e_lo = _band_rms(f, r["after"] - tgt, fmin, 300)
             e_hi = _band_rms(f, r["after"] - tgt, 300, fmax)
             (_, _), (_, pos_lo) = r["stats_lo"]
@@ -937,6 +975,10 @@ def auto_settings(an, settings, conservative=0.5, progress=None):
     lines.append(f"校正範圍：沿用你的設定 {fmin:.0f} Hz–{fmax / 1000:g} kHz（量測資料建議 {fmin_sug:.0f} Hz–{fmax_sug / 1000:g} kHz"
                  + ("；高頻資料可能不可靠" if not hf_ok else "") + "）")
     lines.append("目標曲線：" + ("已確定，" if locked else "") + "沿用你設定的目標曲線設計（自動最佳化不更改目標曲線）")
+    if R.band_strength_curve(f, ds.params) is not None:
+        lines.append(f"分頻段校正：每組候選都依頻段強度設計與評分（{cand.get('bs_f1', 200.0):g} Hz 以下 "
+                     f"{cand.get('bs_low', 100.0):g}%、{cand.get('bs_f2', 500.0):g} Hz {cand.get('bs_mid', 50.0):g}%、"
+                     f"校正上限 {cand.get('bs_high', 0.0):g}%；保留原本聲音的頻段不算誤差）")
     if score_best is not None:
         w = score_weights(settings)
         names = dict(freq="頻率響應", decay="低頻衰減", impulse="Impulse", gd="Group Delay", coherence="左右合成")
@@ -975,13 +1017,24 @@ def _score_metrics(an, ds, ref):
     """Measured (ds None: no correction) or predicted (with ds's filters) metrics at the measurement positions,
     as the FIR tool's evaluation table computes them: RMS deviation, decay, pre-ringing / D50, group delay, L+R."""
     import roomcorr_firopt as FO
+    kw = band_model_args(an, ref)                  # 分頻段校正: deviations measured from the per-band intended response
     if ds is None:
         u = np.zeros(int(ref.h["L"].shape[0]))
         u[0] = 1.0
-        m = FO.Model(an, {"L": u, "R": u}, ref.tgt_rel, an.fs)
+        m = FO.Model(an, {"L": u, "R": u}, ref.tgt_rel, an.fs, **kw)
     else:
-        m = FO.Model(an, ds.h, ds.tgt_rel, an.fs, hx=getattr(ds, "hx", None) or None)
+        m = FO.Model(an, ds.h, ds.tgt_rel, an.fs, hx=getattr(ds, "hx", None) or None, **kw)
     return m.metrics([], int(ref.h["L"].shape[0]))
+
+
+def band_model_args(an, ds):
+    """FIR-tool model arguments for 分頻段校正: per channel the response the design intends (measured + strength x
+    (target - measured)) and the strength itself as a weight, so later optimisation does not fill in what the per-band
+    design deliberately leaves as the speaker sounds.  {} when the design has it off (the model is then unchanged)."""
+    bs = R.band_strength_curve(an.f, ds.params)
+    if bs is None:
+        return {}
+    return dict(tgt_ch={c: ds.per[c]["before"] + bs * (ds.tgt_rel - ds.per[c]["before"]) for c in "LR"}, wband=bs)
 
 
 def _score_parts(before, after):

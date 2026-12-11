@@ -12,6 +12,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   in HANDOFF. Done so far: all filter computations follow the user's target curve — `auto_settings` keeps the target
   (preset / dragged points / sliders) and the correction range `fmin`/`fmax` (measured values only appear as
   suggestions in its report), and MSO aims at the full target curve (`BassPage.target_lift`).
+  Also: 分頻段校正 (`band_strength`, per-band correction strength) is on by default and every design path follows it —
+  magnitude/phase (`design_filter`), modal EQ, MIMO, phase tools, sub EQ, the FIR tool (`band_model_args`) and
+  `auto_settings` scoring; existing installs are switched on once (`enable_band_strength_once`). The "option off ⇒
+  unchanged" check therefore compares main against this tree with `band_strength=False`.
 - Build general-purpose features; don't tune the algorithms to the owner's particular room — report data instead.
 - The owner's PRs are auto-merged (standing authorisation); the Mac picks up `main` via the updater / launchers below.
 - `roomcorr/HANDOFF_給_Claude_Code.md` is the detailed running log of design decisions, algorithm notes and past

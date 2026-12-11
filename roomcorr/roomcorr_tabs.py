@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
 from scipy import signal
 from scipy.io import wavfile
 
+import roomcorr_analysis as A
 import roomcorr_dsp as D
 import roomcorr_firopt as FO
 from roomcorr_theme import COBALT, MUTED, ORANGE, Card, GradientButton, Segmented, Toggle
@@ -336,7 +337,8 @@ class FirToolTab(QWidget):
             self.seg_src.set_value("chain")
             self.b_opt.setEnabled(False)
             return
-        self.model = FO.Model(an, ds.h, ds.tgt_rel, self.fs(), fmax=float(w.cur["fmax"]), hx=getattr(ds, "hx", None))
+        self.model = FO.Model(an, ds.h, ds.tgt_rel, self.fs(), fmax=float(w.cur["fmax"]), hx=getattr(ds, "hx", None),
+                              **A.band_model_args(an, ds))     # 分頻段校正: optimise toward the per-band intended response
         self.metrics0 = self.model.metrics([], self.taps())
         self.b_opt.setEnabled(True)
 
