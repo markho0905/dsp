@@ -685,9 +685,14 @@ class AdvancedDialog(QDialog):
         self.timing.setChecked(bool(m.get("sweep_timing", False)))
         self.timing.setToolTip("每次掃頻前後由左喇叭播一段短掃頻當時間標記，\n用來對齊延遲並修正麥克風與 DAC 的時脈差。")
         row(c, self.micmp, help_text="原本只修正麥克風的幅度；打開後也修正它的相位（由幅度推算最小相位）。改變後會重新分析。")
+        self.split = QCheckBox("錄音與播放分開串流（實驗性，需打開聲學時間參考）")
+        self.split.setChecked(bool(m.get("sweep_split", False)))
         row(c, self.timing, help_text="UMIK-1 之類的 USB 麥克風和 DAC 各用自己的時脈，每次掃頻的延遲都不同，"
                                       "左、右、雙聲道的量測就對不齊。打開後每次掃頻前後由左喇叭播一段短掃頻（時間標記），"
                                       "所有量測都以它對齊，並依兩個標記的間隔修正時脈差。找不到標記時自動改回原本的方法並提示。")
+        row(c, self.split, help_text="麥克風和 DAC 是不同裝置時，原本用一個雙向串流同時錄放，系統要在兩個時脈之間搬資料，"
+                                     "可能掉樣或補樣（脈衝響應被抹開）。打開後改成錄音、播放各開一個串流（REW 的做法），"
+                                     "兩者的起始時間差由時間標記校正。開不起來時自動改回原本的方式並提示。")
         row(c, self.robust, help_text="「測量設定」的重複次數 2 以上才有作用：每次掃頻精確對齊，"
                                       "和其他次差異太大（噪音、有人走動）的一次不列入平均。")
         col.addStretch(1)
@@ -734,7 +739,7 @@ class AdvancedDialog(QDialog):
         m = self.win.mcfg
         re_an = bool(m.get("mic_minphase", False)) != self.micmp.isChecked()
         m["mic_minphase"], m["sweep_robust"] = self.micmp.isChecked(), self.robust.isChecked()
-        m["sweep_timing"] = self.timing.isChecked()
+        m["sweep_timing"], m["sweep_split"] = self.timing.isChecked(), self.split.isChecked()
         self.win.save_cfg()
         if re_an and self.win.session is not None:
             self.win.run_analysis()
@@ -1689,7 +1694,7 @@ class MainWindow(QMainWindow):
             ref = int(m["lout"])
             self.mworker = Worker(lambda prog: RM.run_sweep_timed(
                 a["fs"], a["mic_dev"], a["mic_ch"], a["out_dev"], a["out_chs"], ref, dur, lvl, rep,
-                robust=bool(m.get("sweep_robust", False))))
+                robust=bool(m.get("sweep_robust", False)), split=bool(m.get("sweep_split", False))))
         else:
             self.mworker = Worker(lambda prog: run_sweep(a["fs"], a["mic_dev"], a["mic_ch"], a["out_dev"], a["out_chs"],
                                                          dur, lvl, rep, robust=bool(m.get("sweep_robust", False))))
@@ -1737,6 +1742,8 @@ class MainWindow(QMainWindow):
             rep = t.get("repeats") or [{}]
             self.session.meta.setdefault("timing", {})[f"{kind}{pos}"] = rep
             self.session._save_meta()
+            if isinstance(t.get("split"), str):
+                out.append(f"⚠ {where}：分開串流開不起來（{t['split'][8:]}），這次改用原本的雙向串流。")
             if not t.get("ok"):
                 out.append(f"⚠ {where}：找不到時間標記（左喇叭的短掃頻），這次改用原本的方法對齊。請確認左喇叭有聲音、音量足夠。")
             elif any(abs(r.get("drift_ppm") or 0) > 100 for r in rep):
@@ -1744,14 +1751,17 @@ class MainWindow(QMainWindow):
                 out.append(f"⚠ {where}：麥克風和 DAC 的時脈差 {max(abs(r['drift_ppm']) for r in rep):.0f} ppm，偏大"
                            "（正常約幾十 ppm），多半是錄音中有掉樣。請把 UMIK-1 直接插在 Mac 上（不經 USB Hub、線不要太長），"
                            "掃頻長度改短（約 5 秒）後重測。")
+            if t.get("dropped"):
+                out.append(f"{where}：第 {t['dropped']} 次掃頻的時間軸不連續（掉樣），已剔除，用其餘幾次平均。")
             if any(r.get("xrun") for r in rep):
                 out.append(f"⚠ {where}：掃頻時音訊緩衝區溢位／欠載（掉樣），這次量測不可靠，請關掉其他用到音訊的程式後重測。")
         try:
             if kind != "LR":
                 q = RM.ir_quality(full, fs)
                 if not q["ok"]:
-                    out.append(f"⚠ {where}：脈衝響應沒有清楚的直達聲（直達／早期 {q['direct_early_db']:.0f} dB，"
-                               f"直達／之前 {q['direct_pre_db']:.0f} dB；正常約 20 dB 以上／30 dB 以上），量測可能被抹開，建議重測。")
+                    out.append(f"⚠ {where}：脈衝響應不乾淨（直達／早期 {q['direct_early_db']:.0f} dB、直達／之前 "
+                               f"{q['direct_pre_db']:.0f} dB、各頻帶抵達時間差 {q['band_spread_ms']:.1f} ms；正常約 "
+                               "20 dB 以上／30 dB 以上／0.5 ms 以下），量測可能被抹開或錄音中掉樣，建議重測。")
             if all(self.session.has(k, pos) for k in ("L", "R", "LR")) and kind in ("L", "R", "LR"):
                 ld = {k: np.load(self.session.path(k, pos))["ir"] for k in ("L", "R", "LR")}
                 c = RM.lr_consistency(ld["L"], ld["R"], ld["LR"], fs)

@@ -106,3 +106,133 @@ def test_option_off_is_the_original_code_path():
     start = old.index("def run_sweep(")
     end = old.index("\ndef ", start + 1)
     assert old[start:end].rstrip() == inspect.getsource(RM.run_sweep).rstrip()
+
+
+def test_strong_reflection_does_not_break_the_clock_estimate():
+    """A reflection as strong as the direct sound at 5-20 kHz: the largest-peak choice used to differ between marker A
+    and B (278 ppm error, 17-sample jitter).  The clock ratio now comes from marker A vs B themselves."""
+    saved = H[1]
+    try:
+        h = _room_ir(8.0, 1)
+        h[int(8e-3 * FS) + int(1.5e-3 * FS)] += 1.0
+        H[1] = h
+        peaks = []
+        for seed in range(4):
+            full = RM.run_sweep_timed(FS, 0, 1, 1, [1], 1, 3, -20, playrec=FakeDevice(seed=seed).playrec)[0]
+            info = RM.LAST_TIMING["repeats"][0]
+            assert info["ok"] and abs(abs(info["drift_ppm"]) - 60) < 1, info
+            peaks.append(int(np.argmax(np.abs(full[:len(full) // 2]))))
+        assert max(peaks) - min(peaks) <= 1, peaks
+    finally:
+        H[1] = saved
+
+
+class _FakeStreams:
+    """sounddevice stand-in with InputStream / OutputStream: entering the OutputStream renders the whole buffer
+    through the fake room and feeds it to the input callback (input started `pre` s earlier + a device latency)."""
+
+    def __init__(self, fail_input=False, ppm=60.0, seed=0):
+        self.fail_input, self.dev = fail_input, FakeDevice(ppm=ppm, seed=seed)
+        self.icb = None
+        outer = self
+
+        class InputStream:
+            def __init__(self, callback=None, channels=1, **k):
+                if outer.fail_input:
+                    raise RuntimeError("no such device")
+                outer.icb, outer.in_ch = callback, channels
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class OutputStream:
+            def __init__(self, callback=None, channels=2, **k):
+                self.cb, self.ch = callback, channels
+
+            def __enter__(self):
+                blocks, n = [], 0
+                while True:
+                    buf = np.zeros((512, self.ch), np.float32)
+                    self.cb(buf, 512, None, None)
+                    blocks.append(buf)
+                    n += 512
+                    if not buf.any() and n > 48000 * 30:
+                        break
+                    if n > 48000 * 60:
+                        break
+                played = np.concatenate(blocks)
+                rec = outer.dev.playrec(played, samplerate=FS, input_mapping=[1],
+                                        output_mapping=list(range(1, self.ch + 1)), device=(0, 1), blocking=True)[:, 0]
+                rec = np.r_[np.zeros(int(0.3 * FS) + 777), rec]           # input started earlier
+                for i in range(0, len(rec), 512):
+                    blk = np.zeros((512, outer.in_ch), np.float32)
+                    seg = rec[i:i + 512]
+                    blk[:len(seg), 0] = seg
+                    outer.icb(blk, 512, None, None)
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        self.InputStream, self.OutputStream = InputStream, OutputStream
+        self.playrec = self.dev.playrec
+        self.get_status = lambda: __import__("types").SimpleNamespace(
+            input_overflow=False, input_underflow=False, output_underflow=False, output_overflow=False)
+
+
+def _with_sd(fake, fn):
+    sys.modules["sounddevice"] = fake
+    try:
+        return fn()
+    finally:
+        sys.modules.pop("sounddevice", None)
+
+
+def test_split_streams_share_a_time_base():
+    fake = _FakeStreams(seed=11)
+    full = {k: _with_sd(fake, lambda c=chs: RM.run_sweep_timed(FS, 0, 1, 1, c, 1, 3, -20, split=True)[0])
+            for k, chs in (("L", [1]), ("R", [2]), ("LR", [1, 2]))}
+    assert RM.LAST_TIMING["split"] is True and RM.LAST_TIMING["ok"]
+    pk = int(np.argmax(np.abs(full["L"][:len(full["L"]) // 2]))) - int(0.010 * FS)
+    irs = {k: RM.R.crop(v, pk, FS) for k, v in full.items()}
+    assert RM.lr_consistency(irs["L"], irs["R"], irs["LR"], FS) > 0.98
+
+
+def test_split_falls_back_to_duplex():
+    fake = _FakeStreams(fail_input=True, seed=12)
+    _with_sd(fake, lambda: RM.run_sweep_timed(FS, 0, 1, 1, [1], 1, 3, -20, split=True))
+    assert str(RM.LAST_TIMING["split"]).startswith("failed") and RM.LAST_TIMING["ok"]
+
+
+def test_band_spread_flags_dropouts():
+    """Samples lost part-way through the sweep shift every octave band above that point."""
+    class Dropping(FakeDevice):
+        def playrec(self, data, **k):
+            rec = super().playrec(data, **k)[:, 0]
+            cut = int(0.3 * FS) + int(0.2 * FS) + int(0.7 * FS) + int(0.80 * 3 * FS)   # 80 % into the 3 s sweep
+            rec = np.r_[rec[:cut], rec[cut + 240:], np.zeros(240, np.float32)]        # 5 ms lost
+            return rec[:, None]
+    good = RM.run_sweep_timed(FS, 0, 1, 1, [1], 1, 3, -20, playrec=FakeDevice(seed=21).playrec)[0]
+    bad = RM.run_sweep_timed(FS, 0, 1, 1, [1], 1, 3, -20, playrec=Dropping(seed=21).playrec)[0]
+    assert RM.band_arrival_spread(good, FS) <= 0.5
+    assert RM.band_arrival_spread(bad, FS) > 0.5
+    assert not RM.ir_quality(bad, FS)["ok"]
+
+
+def test_repeats_with_dropouts_are_dropped():
+    class Sometimes(FakeDevice):
+        n = 0
+
+        def playrec(self, data, **k):
+            rec = super().playrec(data, **k)[:, 0]
+            Sometimes.n += 1
+            if Sometimes.n == 2:                  # the second of three repeats loses 5 ms
+                cut = int(0.3 * FS) + int(0.2 * FS) + int(0.7 * FS) + int(0.8 * 3 * FS)
+                rec = np.r_[rec[:cut], rec[cut + 240:], np.zeros(240, np.float32)]
+            return rec[:, None]
+    full = RM.run_sweep_timed(FS, 0, 1, 1, [1], 1, 3, -20, repeats=3, playrec=Sometimes(seed=31).playrec)[0]
+    assert RM.LAST_TIMING.get("dropped") == [2]
+    assert RM.ir_quality(full, FS)["ok"]
