@@ -36,6 +36,9 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      phase="mixed", taps=16384, out_fs=48000, smooth=1 / 6, max_boost=6.0, max_cut=15.0,
                      mimo=False, decay=False, limit_boost=True, delay_ms=30.0, phase_fmax=400.0, dip=10.0,
                      pre_ms=30.0, align=False, headroom=1.0, keep_bass=False, mimo_fmax=150.0, mimo_support=1.0,
+                     # magnitude fidelity of mixed-phase filters (on by default: without it a phase correction that
+                     # does not fit in the filter delay bends the filter's magnitude by several dB)
+                     guard_mag=True, guard_mag_db=1.0,
                      mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0,
                      guard_pre=False, guard_pre_db=-30.0, guard_pre_bands=False, guard_pre_self=False,
                      guard_pre_self_db=-20.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
@@ -121,7 +124,7 @@ def params_from_settings(s):
                        guard_bass=bool(s.get("guard_bass", False)), guard_bass_hz=float(s.get("guard_bass_hz", 0.0)),
                        guard_slope_on=bool(s.get("guard_slope_on", False)), guard_slope=float(s.get("guard_slope", 24.0)),
                        guard_soft=bool(s.get("guard_soft", False)),
-                       guard_confidence=bool(s.get("guard_confidence", False)),
+                       guard_confidence=bool(s.get("guard_confidence", False)), guard_mag=bool(s.get("guard_mag", True)), guard_mag_db=float(s.get("guard_mag_db", 1.0)),
                        guard_thd=bool(s.get("guard_thd", False)), guard_thd_pct=float(s.get("guard_thd_pct", 3.0)),
                        **_extra_params(s))
 
@@ -768,6 +771,10 @@ class Analysis:
                     parts.append(f"{kind} {gd['pre_before']:.0f} dB（在上限內{band}）")
                 if "pre_self_before" in gd:
                     parts.append(f"濾波器本身的預振鈴 {gd['pre_self_before']:.0f}→{gd['pre_self_after']:.0f} dB")
+            if gd.get("mag_scale", 1.0) < 1.0:
+                keep = "、".join(f"{fc:g} Hz {v * 100:.0f}%" for fc, v in sorted(gd.get("mag_scales", {}).items()))
+                parts.append(f"相位修正放不進濾波器延遲，幅度偏離設計值 {gd['mag_before']:.1f}→{gd['mag_after']:.1f} dB"
+                             f"（最嚴重在 {gd['mag_hz']:.0f} Hz；分頻段保留相位修正：{keep}）")
             if gd.get("bass_hz", 0) > 0:
                 parts.append(f"{gd['bass_hz']:.0f} Hz 以下只削不補")
             if "thd_lo" in gd:

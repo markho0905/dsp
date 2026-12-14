@@ -64,8 +64,13 @@ def main():
         sd._terminate = sd._initialize = lambda: None
         sd.stop = lambda: None
         sys.modules["sounddevice"] = sd
+    from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication
     import roomcorr_app as RA
+    # macOS QSettings goes through cfprefsd, which ignores $HOME, so the native format would read the user's real
+    # app settings; use an INI file inside the temporary HOME instead.
+    _ini = os.path.join(_home, "roomcorr_settings.ini")
+    RA.QSettings = lambda *x, **k: QSettings(_ini, QSettings.IniFormat)
     RA.MainWindow.start_audio = lambda self, *x, **k: None
     RA.MainWindow.save_cfg = lambda self: None
     app = QApplication.instance() or QApplication(sys.argv)
