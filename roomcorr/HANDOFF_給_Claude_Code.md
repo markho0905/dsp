@@ -364,3 +364,19 @@
   - review 其他發現（原本就存在，未修）：MIMO 路徑的 after／統計沒有比重；位置一致性保護與預振鈴保護不看比重；
     `band_report` 的各位置誤差（auto 的 pos_lo）不看比重；weakref 回呼可能在音訊執行緒釋放舊卷積器（小緩衝可能 xrun）；
     `_drop` 的閉包形成循環參照，換到 CamillaDSP 引擎後舊卷積器要等 gc 才釋放。
+
+
+## 2026-12-14 聲學時間參考＋時脈漂移補償（量測）
+- 起因：2026-11-08 的 3 點量測（UMIK-1 錄、Omnia 播）脈衝響應被抹開：2–8 kHz 直達聲／之後 1–30 ms 只有 13–16 dB，
+  同一房間 REW（acoustic timing reference）是 24 dB；雙聲道量測和左＋右複數和在 150 Hz 以上對不起來（0.11–0.82）。
+  `sd.playrec(device=(mic, out))` 兩個裝置各用各的時脈，`Session.save` 假設延遲固定。
+- 新增（預設關閉，`mcfg["sweep_timing"]`，進階設定「量測與分析」）：`roomcorr_measure.run_sweep_timed`：
+  掃頻前後由左喇叭（`lout`）播 50 ms 1–16 kHz 短掃頻當標記；`timed_align` 用兩個標記求延遲與時脈比，
+  以 windowed-sinc（`_warp`）把錄音重取樣到 DAC 的時間軸，參考喇叭的直達聲落在 IR 的 `TIMING_OFFSET_S`（0.1 s）。
+  找不到標記（信心 < 20 dB 或時脈差 > 1000 ppm）時改回原本的峰值對齊並提示。`run_sweep` 原封不動（測試比對 origin/main）。
+- 新增檢查（只顯示提示，不改任何檔案；`session.json` 的 `timing` 只在選項打開時寫入）：`MainWindow.measure_checks`
+  → `ir_quality`（單喇叭量測：直達／早期 ≥ 18 dB 且 直達／之前 ≥ 30 dB）、`lr_consistency`（同位置 L、R、LR 都有時，
+  150–1000 Hz 一致性 < 0.9 就提示）。
+- 注意：模擬中單純的線性時脈差不會把 IR 抹開；11/8 的抹開可能還有兩裝置串流的掉樣／補樣（PortAudio 分開的輸入輸出裝置），
+  標記只能修延遲與線性漂移。若打開後 `ir_quality` 仍不合格，建議用 Audio MIDI 設定建「聚集裝置」（UMIK-1＋Omnia，UMIK-1 開漂移修正）。
+- 測試：`tests/test_timing_ref.py`（假的 USB 麥克風：每次延遲不同＋60 ppm）。

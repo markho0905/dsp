@@ -72,6 +72,176 @@ def run_sweep(fs, mic_dev, mic_ch, out_dev, out_chs, dur, level_db, repeats=1,
     return full, 20 * np.log10(max(peaks) + 1e-12), float(snr)
 
 
+# ---------------------------------------------------------------- added: acoustic timing reference + clock-drift fix
+# A USB measurement microphone (e.g. miniDSP UMIK-1) and the DAC run on separate clocks: the latency between them is not
+# the same from one sweep to the next, and the two sample rates differ by tens of ppm.  With the option on, run_sweep
+# plays a short chirp ("timing marker") from one fixed speaker before and after the sweep.  The two markers in the
+# recording give the latency (-> every measurement shares one time origin, so L, R and L+R line up) and the clock ratio
+# (-> the recording is re-sampled onto the DAC's clock before deconvolution).  Option off = original code path.
+
+LAST_TIMING = {}         # added: what the timing reference measured on the last run_sweep (latency, drift, confidence)
+TIMING_OFFSET_S = 0.1    # direct sound of the timing-reference speaker lands about here in the full IR
+MARKER_GAP_S = 0.7       # silence between marker A and the sweep (room decay of the marker)
+
+
+def timing_marker(fs, dur=0.05, f1=1000.0, f2=16000.0):
+    """Short log chirp used as the acoustic timing marker."""
+    return R.log_sweep(fs, dur, f1, min(f2, 0.45 * fs), fade=0.005)
+
+
+def timed_layout(fs, sweep, marker, tail):
+    """Sample positions of marker A, the sweep and marker B in the played buffer."""
+    a0 = int(0.3 * fs)
+    s0 = a0 + len(marker) + int(MARKER_GAP_S * fs)
+    b0 = s0 + len(sweep) + int(tail * fs)
+    end = b0 + len(marker) + int(MARKER_GAP_S * fs)
+    return a0, s0, b0, end
+
+
+def _find_marker(mic, marker, lo, hi):
+    """Start of the marker in mic[lo:hi] (fractional samples) and the matched-filter peak-to-median ratio in dB."""
+    from scipy.signal import fftconvolve, hilbert
+    lo, hi = max(int(lo), 0), min(int(hi), len(mic))
+    if hi - lo < 2 * len(marker):
+        return None, 0.0
+    c = fftconvolve(mic[lo:hi], marker[::-1], mode="full")
+    env = np.abs(hilbert(c))
+    k = int(np.argmax(env))
+    frac = 0.0
+    if 0 < k < len(env) - 1:
+        a, b, d = env[k - 1], env[k], env[k + 1]
+        den = a - 2 * b + d
+        frac = float(np.clip(0.5 * (a - d) / den, -0.5, 0.5)) if den else 0.0
+    conf = 20 * np.log10(env[k] / (np.median(env) + 1e-30))
+    return lo + k + frac - (len(marker) - 1), float(conf)
+
+
+def _warp(x, t, half=16):
+    """x evaluated at fractional sample positions t (windowed-sinc interpolation; outside x -> 0)."""
+    out = np.zeros(len(t))
+    k = np.arange(-half + 1, half + 1)
+    win = lambda u: 0.5 + 0.5 * np.cos(np.pi * u / half)     # noqa: E731
+    for i0 in range(0, len(t), 65536):
+        tt = t[i0:i0 + 65536]
+        base = np.floor(tt).astype(np.int64)
+        idx = base[:, None] + k[None, :]
+        u = tt[:, None] - idx
+        w = np.sinc(u) * win(np.clip(u, -half, half))
+        ok = (idx >= 0) & (idx < len(x))
+        out[i0:i0 + 65536] = np.sum(np.where(ok, x[np.clip(idx, 0, len(x) - 1)], 0.0) * w, axis=1)
+    return out
+
+
+def timed_align(mic, fs, layout, marker, max_ppm=1000.0):
+    """Find markers A and B in the recording; return (mic re-sampled onto the played timeline, with the latency and
+    propagation delay of the reference speaker removed, info).  If the markers are not found reliably the
+    recording is returned unchanged with info['ok'] = False."""
+    a0, s0, b0, _ = layout
+    ta, ca = _find_marker(mic, marker, 0, a0 + len(marker) + int(0.6 * fs))
+    info = dict(ok=False, latency_ms=None, drift_ppm=None, conf_db=None)
+    if ta is None:
+        return mic, info
+    exp_b = ta + (b0 - a0)
+    tb, cb = _find_marker(mic, marker, exp_b - int(0.05 * fs), exp_b + len(marker) + int(0.05 * fs))
+    if tb is None:
+        return mic, info
+    r = (tb - ta) / (b0 - a0)
+    info.update(latency_ms=float((ta - a0) * 1e3 / fs), drift_ppm=float((r - 1) * 1e6), conf_db=float(min(ca, cb)))
+    if abs(r - 1) * 1e6 > max_ppm or min(ca, cb) < 20:
+        return mic, info
+    n = np.arange(len(mic), dtype=float)
+    y = _warp(mic, ta + (n - a0) * r)          # sample n of y = what the mic heard when the DAC played sample n
+    info["ok"] = True
+    return y, info
+
+
+def ir_quality(full, fs):
+    """Is there a clear direct sound?  2-8 kHz energy envelope: direct-sound peak vs the mean of 1-30 ms after it, and
+    vs the 2-20 ms before it.  Reference (same room, UMIK-1, REW with acoustic timing reference): 24 dB / 80 dB; the
+    smeared RoomCorr measurements of 2026-11-08: 13-16 dB / 10-47 dB."""
+    from scipy.signal import butter, hilbert, sosfiltfilt
+    x = np.asarray(full, float)[:len(full) // 2]
+    y = sosfiltfilt(butter(4, [2000, min(8000, 0.45 * fs)], "bp", fs=fs, output="sos"), x)
+    e = np.abs(hilbert(y)) ** 2
+    p = int(np.argmax(e))
+    post = e[p + int(0.001 * fs): p + int(0.030 * fs)]
+    pre = e[max(p - int(0.020 * fs), 0): max(p - int(0.002 * fs), 0)]
+    d_early = 10 * np.log10(e[p] / (post.mean() + 1e-30)) if len(post) else float("nan")
+    d_pre = 10 * np.log10(e[p] / (pre.mean() + 1e-30)) if len(pre) > int(0.005 * fs) else float("nan")
+    ok = d_early >= 18 and not (d_pre == d_pre and d_pre < 30)
+    return dict(direct_early_db=float(d_early), direct_pre_db=float(d_pre), ok=bool(ok))
+
+
+def lr_consistency(l_ir, r_ir, lr_ir, fs, f_lo=150.0, f_hi=1000.0, length=0.3):
+    """How well the L+R measurement equals the complex sum of the L and R measurements (same position, same time
+    origin): normalised correlation of the spectra in f_lo..f_hi, 1 = identical.  Low values mean the three
+    measurements do not share a time base."""
+    from scipy.fft import rfft, rfftfreq
+    n = int(length * fs)
+    seg = [np.asarray(x, float)[:n] for x in (l_ir, r_ir, lr_ir)]
+    nf = 1 << int(np.ceil(np.log2(n)))
+    f = rfftfreq(nf, 1 / fs)
+    m = (f >= f_lo) & (f <= f_hi)
+    L, Rr, LR = (rfft(x, nf)[m] for x in seg)
+    s = L + Rr
+    return float(abs(np.vdot(s, LR)) / (np.linalg.norm(s) * np.linalg.norm(LR) + 1e-30))
+
+
+def run_sweep_timed(fs, mic_dev, mic_ch, out_dev, out_chs, ref_ch, dur, level_db, repeats=1,
+                    f1=15.0, f2=20000.0, tail=1.5, robust=False, playrec=None):
+    """run_sweep with an acoustic timing reference on output channel ref_ch (1-based, played before and after the
+    sweep).  Same return value as run_sweep; LAST_TIMING holds latency / drift / marker confidence of each repeat."""
+    if playrec is None:
+        import sounddevice as sd
+        playrec = sd.playrec
+    f2 = min(f2, 0.45 * fs)
+    sweep = R.log_sweep(fs, dur, f1, f2) * 10 ** (level_db / 20)
+    marker = timing_marker(fs) * 10 ** (level_db / 20)
+    lay = timed_layout(fs, sweep, marker, tail)
+    a0, s0, b0, end = lay
+    chans = list(out_chs) + ([ref_ch] if ref_ch not in out_chs else [])
+    data = np.zeros((end, len(chans)), np.float32)
+    for j, ch in enumerate(chans):
+        if ch in out_chs:
+            data[s0:s0 + len(sweep), j] = sweep
+        if ch == ref_ch:
+            data[a0:a0 + len(marker), j] = marker
+            data[b0:b0 + len(marker), j] = marker
+    fulls, peaks, infos = [], [], []
+    off = int(round(TIMING_OFFSET_S * fs))
+    for _ in range(repeats):
+        rec = playrec(data, samplerate=fs, input_mapping=[mic_ch], output_mapping=chans,
+                      device=(mic_dev, out_dev), blocking=True)
+        mic = np.asarray(rec)[:, 0].astype(float)
+        peaks.append(np.abs(mic).max())
+        y, info = timed_align(mic, fs, lay, marker)
+        infos.append(info)
+        if info["ok"]:
+            # the reference speaker's sweep starts at y[s0]; start TIMING_OFFSET_S earlier so it lands there in the IR
+            seg = y[s0 - off:b0 - off]
+        else:
+            seg = mic[s0:b0]
+        fulls.append(R.deconvolve(seg, sweep))
+    LAST_TIMING.clear()
+    LAST_TIMING.update(repeats=infos, ok=all(i["ok"] for i in infos))
+    if robust and len(fulls) > 1:
+        full, rinfo = robust_average(fulls, fs)
+        LAST_SWEEP.clear()
+        LAST_SWEEP.update(rinfo)
+    else:
+        full = np.mean(fulls, axis=0) if LAST_TIMING["ok"] else fulls[0]
+        if not LAST_TIMING["ok"] and len(fulls) > 1:     # fall back to the original peak alignment
+            p0 = int(np.argmax(np.abs(fulls[0][:len(fulls[0]) // 2])))
+            acc = fulls[0].copy()
+            for x in fulls[1:]:
+                acc += np.roll(x, p0 - int(np.argmax(np.abs(x[:len(x) // 2]))))
+            full = acc / len(fulls)
+    p0 = int(np.argmax(np.abs(full[:len(full) // 2])))
+    sg = full[p0 + int(1.1 * fs): p0 + int(1.45 * fs)]
+    snr = 20 * np.log10(abs(full[p0]) / (sg.std() + 1e-15)) if len(sg) > 100 else float("nan")
+    return full, 20 * np.log10(max(peaks) + 1e-12), float(snr)
+
+
 def _frac_peak(x, p):
     if p <= 0 or p >= len(x) - 1:
         return 0.0

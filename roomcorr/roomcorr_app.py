@@ -681,7 +681,13 @@ class AdvancedDialog(QDialog):
         self.robust = QCheckBox("重複掃頻：次取樣對齊＋剔除異常")
         self.robust.setChecked(bool(m.get("sweep_robust", False)))
         self.robust.setToolTip("重複次數 2 以上才有作用：每次掃頻以次取樣精度對齊，\n和其他次差異太大（噪音、有人走動）的一次不列入平均。")
+        self.timing = QCheckBox("聲學時間參考＋時脈漂移補償（USB 麥克風建議打開）")
+        self.timing.setChecked(bool(m.get("sweep_timing", False)))
+        self.timing.setToolTip("每次掃頻前後由左喇叭播一段短掃頻當時間標記，\n用來對齊延遲並修正麥克風與 DAC 的時脈差。")
         row(c, self.micmp, help_text="原本只修正麥克風的幅度；打開後也修正它的相位（由幅度推算最小相位）。改變後會重新分析。")
+        row(c, self.timing, help_text="UMIK-1 之類的 USB 麥克風和 DAC 各用自己的時脈，每次掃頻的延遲都不同，"
+                                      "左、右、雙聲道的量測就對不齊。打開後每次掃頻前後由左喇叭播一段短掃頻（時間標記），"
+                                      "所有量測都以它對齊，並依兩個標記的間隔修正時脈差。找不到標記時自動改回原本的方法並提示。")
         row(c, self.robust, help_text="「測量設定」的重複次數 2 以上才有作用：每次掃頻精確對齊，"
                                       "和其他次差異太大（噪音、有人走動）的一次不列入平均。")
         col.addStretch(1)
@@ -728,6 +734,7 @@ class AdvancedDialog(QDialog):
         m = self.win.mcfg
         re_an = bool(m.get("mic_minphase", False)) != self.micmp.isChecked()
         m["mic_minphase"], m["sweep_robust"] = self.micmp.isChecked(), self.robust.isChecked()
+        m["sweep_timing"] = self.timing.isChecked()
         self.win.save_cfg()
         if re_an and self.win.session is not None:
             self.win.run_analysis()
@@ -1677,8 +1684,15 @@ class MainWindow(QMainWindow):
         pg.set_progress(self.m_done / self.m_total,
                         f"[{self.m_done + 1}/{self.m_total}] {desc} · {kind_name(kind)}　掃頻中（約 {(dur + 2) * rep:.0f} 秒）…")
         self.measureChanged.emit()
-        self.mworker = Worker(lambda prog: run_sweep(a["fs"], a["mic_dev"], a["mic_ch"], a["out_dev"], a["out_chs"],
-                                                     dur, lvl, rep, robust=bool(m.get("sweep_robust", False))))
+        if m.get("sweep_timing"):                # added: acoustic timing reference from the left speaker
+            import roomcorr_measure as RM
+            ref = int(m["lout"])
+            self.mworker = Worker(lambda prog: RM.run_sweep_timed(
+                a["fs"], a["mic_dev"], a["mic_ch"], a["out_dev"], a["out_chs"], ref, dur, lvl, rep,
+                robust=bool(m.get("sweep_robust", False))))
+        else:
+            self.mworker = Worker(lambda prog: run_sweep(a["fs"], a["mic_dev"], a["mic_ch"], a["out_dev"], a["out_chs"],
+                                                         dur, lvl, rep, robust=bool(m.get("sweep_robust", False))))
         self.mworker.done.connect(self._task_done)
         self.mworker.failed.connect(self._task_failed)
         self.mworker.start()
@@ -1704,8 +1718,44 @@ class MainWindow(QMainWindow):
             RM.LAST_SWEEP.clear()
         if isinstance(snr, (int, float)) and snr == snr and snr < 30:
             self.pages["measure"].status.setText(f"⚠ {pos_name(pos)} · {kind_name(kind)} 的 SNR 只有 {snr:.0f} dB，建議提高音量或減少噪音後重測。")
+        warn = self.measure_checks(kind, pos, full)       # added: timing reference / direct sound / L+R checks
+        if warn:
+            low = isinstance(snr, (int, float)) and snr == snr and snr < 30
+            st = self.pages["measure"].status
+            st.setText("\n".join(([st.text()] if low else []) + warn))
         self.measureChanged.emit()
         QTimer.singleShot(250, self._next_task)
+
+    def measure_checks(self, kind, pos, full):
+        """Added: warnings about the measurement just saved (no effect on any file except session.json 'timing',
+        which is only written with the timing reference on)."""
+        import roomcorr_measure as RM
+        fs, out = int(self.mcfg["rate"]), []
+        where = f"{pos_name(pos)} · {kind_name(kind)}"
+        if self.mcfg.get("sweep_timing"):
+            t = dict(RM.LAST_TIMING)
+            rep = t.get("repeats") or [{}]
+            self.session.meta.setdefault("timing", {})[f"{kind}{pos}"] = rep
+            self.session._save_meta()
+            if not t.get("ok"):
+                out.append(f"⚠ {where}：找不到時間標記（左喇叭的短掃頻），這次改用原本的方法對齊。請確認左喇叭有聲音、音量足夠。")
+            elif any(abs(r.get("drift_ppm") or 0) > 300 for r in rep):
+                out.append(f"⚠ {where}：麥克風和 DAC 的時脈差 {max(abs(r['drift_ppm']) for r in rep):.0f} ppm，偏大，請檢查取樣率設定。")
+        try:
+            if kind != "LR":
+                q = RM.ir_quality(full, fs)
+                if not q["ok"]:
+                    out.append(f"⚠ {where}：脈衝響應沒有清楚的直達聲（直達／早期 {q['direct_early_db']:.0f} dB，"
+                               f"直達／之前 {q['direct_pre_db']:.0f} dB；正常約 20 dB 以上／30 dB 以上），量測可能被抹開，建議重測。")
+            if all(self.session.has(k, pos) for k in ("L", "R", "LR")) and kind in ("L", "R", "LR"):
+                ld = {k: np.load(self.session.path(k, pos))["ir"] for k in ("L", "R", "LR")}
+                c = RM.lr_consistency(ld["L"], ld["R"], ld["LR"], fs)
+                if c < 0.9:
+                    out.append(f"⚠ {pos_name(pos)}：雙聲道量測和左＋右對不起來（一致性 {c:.2f}，正常 0.9 以上），"
+                               "三次量測的時間基準不同。USB 麥克風請在進階設定打開「聲學時間參考」後重測這個位置。")
+        except Exception as e:  # noqa: BLE001
+            out.append(f"（量測檢查失敗：{e}）")
+        return out
 
     def _task_failed(self, msg):
         self.mworker = None
