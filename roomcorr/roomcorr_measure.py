@@ -84,8 +84,9 @@ TIMING_OFFSET_S = 0.1    # direct sound of the timing-reference speaker lands ab
 MARKER_GAP_S = 0.7       # silence between marker A and the sweep (room decay of the marker)
 
 
-def timing_marker(fs, dur=0.05, f1=1000.0, f2=16000.0):
-    """Short log chirp used as the acoustic timing marker."""
+def timing_marker(fs, dur=0.2, f1=5000.0, f2=20000.0):
+    """Short log chirp used as the acoustic timing marker (5-20 kHz like REW's acoustic timing reference: only the
+    tweeter of the reference speaker plays it, so room modes and the woofer's group delay do not move it)."""
     return R.log_sweep(fs, dur, f1, min(f2, 0.45 * fs), fade=0.005)
 
 
@@ -102,7 +103,7 @@ def _find_marker(mic, marker, lo, hi):
     """Start of the marker in mic[lo:hi] (fractional samples) and the matched-filter peak-to-median ratio in dB."""
     from scipy.signal import fftconvolve, hilbert
     lo, hi = max(int(lo), 0), min(int(hi), len(mic))
-    if hi - lo < 2 * len(marker):
+    if hi - lo < len(marker) + 16:
         return None, 0.0
     c = fftconvolve(mic[lo:hi], marker[::-1], mode="full")
     env = np.abs(hilbert(c))
@@ -191,9 +192,10 @@ def run_sweep_timed(fs, mic_dev, mic_ch, out_dev, out_chs, ref_ch, dur, level_db
                     f1=15.0, f2=20000.0, tail=1.5, robust=False, playrec=None):
     """run_sweep with an acoustic timing reference on output channel ref_ch (1-based, played before and after the
     sweep).  Same return value as run_sweep; LAST_TIMING holds latency / drift / marker confidence of each repeat."""
+    status = None
     if playrec is None:
         import sounddevice as sd
-        playrec = sd.playrec
+        playrec, status = sd.playrec, sd.get_status
     f2 = min(f2, 0.45 * fs)
     sweep = R.log_sweep(fs, dur, f1, f2) * 10 ** (level_db / 20)
     marker = timing_marker(fs) * 10 ** (level_db / 20)
@@ -215,6 +217,13 @@ def run_sweep_timed(fs, mic_dev, mic_ch, out_dev, out_chs, ref_ch, dur, level_db
         mic = np.asarray(rec)[:, 0].astype(float)
         peaks.append(np.abs(mic).max())
         y, info = timed_align(mic, fs, lay, marker)
+        info["xrun"] = False
+        if status is not None:              # PortAudio over-/underflow during playrec = samples lost or inserted
+            try:
+                st = status()
+                info["xrun"] = bool(st.input_overflow or st.input_underflow or st.output_underflow or st.output_overflow)
+            except Exception:  # noqa: BLE001
+                pass
         infos.append(info)
         if info["ok"]:
             # the reference speaker's sweep starts at y[s0]; start TIMING_OFFSET_S earlier so it lands there in the IR

@@ -1739,8 +1739,13 @@ class MainWindow(QMainWindow):
             self.session._save_meta()
             if not t.get("ok"):
                 out.append(f"⚠ {where}：找不到時間標記（左喇叭的短掃頻），這次改用原本的方法對齊。請確認左喇叭有聲音、音量足夠。")
-            elif any(abs(r.get("drift_ppm") or 0) > 300 for r in rep):
-                out.append(f"⚠ {where}：麥克風和 DAC 的時脈差 {max(abs(r['drift_ppm']) for r in rep):.0f} ppm，偏大，請檢查取樣率設定。")
+            elif any(abs(r.get("drift_ppm") or 0) > 100 for r in rep):
+                # REW's author: corrections of -170..-190 ppm or more point to dropouts; a normal UMIK is tens of ppm
+                out.append(f"⚠ {where}：麥克風和 DAC 的時脈差 {max(abs(r['drift_ppm']) for r in rep):.0f} ppm，偏大"
+                           "（正常約幾十 ppm），多半是錄音中有掉樣。請把 UMIK-1 直接插在 Mac 上（不經 USB Hub、線不要太長），"
+                           "掃頻長度改短（約 5 秒）後重測。")
+            if any(r.get("xrun") for r in rep):
+                out.append(f"⚠ {where}：掃頻時音訊緩衝區溢位／欠載（掉樣），這次量測不可靠，請關掉其他用到音訊的程式後重測。")
         try:
             if kind != "LR":
                 q = RM.ir_quality(full, fs)

@@ -378,5 +378,10 @@
   → `ir_quality`（單喇叭量測：直達／早期 ≥ 18 dB 且 直達／之前 ≥ 30 dB）、`lr_consistency`（同位置 L、R、LR 都有時，
   150–1000 Hz 一致性 < 0.9 就提示）。
 - 注意：模擬中單純的線性時脈差不會把 IR 抹開；11/8 的抹開可能還有兩裝置串流的掉樣／補樣（PortAudio 分開的輸入輸出裝置），
-  標記只能修延遲與線性漂移。若打開後 `ir_quality` 仍不合格，建議用 Audio MIDI 設定建「聚集裝置」（UMIK-1＋Omnia，UMIK-1 開漂移修正）。
+  標記只能修延遲與線性漂移。掉樣的偵測：`sd.get_status()` 的 over/underflow（`info["xrun"]`）、時脈差 > 100 ppm 提示。
+- 參考（avnirvana REW 論壇，REW 作者 John Mulcahy）：REW 的 acoustic timing reference 是 5–20 kHz 掃頻，「Adjust clock with
+  acoustic ref」在掃頻後再播一次，用兩者間隔修時脈——本功能同一做法；標記因此也改成 5–20 kHz。
+  macOS＋UMIK-1＋另一台輸出裝置連續量測 IR 不一致的案例：作者建議掃頻縮短（256k 就夠）、打開時間參考與時脈修正；
+  時脈修正到 -170～-190 ppm 以上代表有掉樣；**不推薦聚集裝置**（OS 無法可靠地讓不同裝置同步，可能更糟）。
+  UMIK-1 用 USB 時脈，長 USB 線、某些 USB 控制器會影響時脈。
 - 測試：`tests/test_timing_ref.py`（假的 USB 麥克風：每次延遲不同＋60 ppm）。
