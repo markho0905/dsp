@@ -502,10 +502,13 @@ class AdvancedDialog(QDialog):
         self.g_soft.setChecked(bool(s.get("guard_soft", False)))
         self.g_conf = QCheckBox("各位置不一致的頻段減少修正")
         self.g_conf.setChecked(bool(s.get("guard_confidence", False)))
+        self.g_mag = QCheckBox("相位修正不扭曲幅度")                       # added: magnitude fidelity (default on)
+        self.g_mag.setChecked(bool(s.get("guard_mag", True)))
+        self.g_mag_db = dsp(0.2, 6, s.get("guard_mag_db", 1.0), " dB", 0.2)
         self.g_thd = QCheckBox("失真高的頻段減少提升")                     # added: distortion guard
         self.g_thd.setChecked(bool(s.get("guard_thd", False)))
         self.g_thd_pct = dsp(0.5, 20, s.get("guard_thd_pct", 3.0), " %", 0.5)
-        c = card("保護機制", "選用，預設全部關閉；關閉時濾波器和原本完全相同。")
+        c = card("保護機制", "選用；除了「相位修正不扭曲幅度」預設打開，其他預設關閉，關閉時濾波器和原本完全相同。")
         row(c, self.g_pre, help_text="可聽的預振鈴超過上限時，縮小相位修正（依各頻段的聽覺遮蔽時間判斷）。")
         r1 = row(c, self.g_pre_db, "預振鈴上限", "建議 −30 dB；越低越嚴格。", sub=True)
         r2 = row(c, self.g_pre_self, help_text="耳朵不在量測點時，房間的抵消不一定成立，所以也限制濾波器本身的預振鈴。")
@@ -522,6 +525,11 @@ class AdvancedDialog(QDialog):
         follow(self.g_slope_on, [r])
         row(c, self.g_soft, help_text="接近最大提升／衰減時平順收斂，不會突然被截平。")
         row(c, self.g_conf, help_text="各量測位置差異大的頻段減少修正，避免只對一個點好、其他位置變差。")
+        row(c, self.g_mag, help_text="混合相位時，相位修正需要的預響應比濾波器延遲長，超出的部分被截掉，"
+                                     "濾波器的幅度就偏離設計（低頻共振處可能多削十幾 dB、挖出凹洞）。"
+                                     "打開後逐頻段縮小相位修正，直到幅度回到設計值的容許誤差內。")
+        r = row(c, self.g_mag_db, "幅度容許誤差", "建議 1 dB。", sub=True)
+        follow(self.g_mag, [r])
         row(c, self.g_thd, help_text="用 REW 量到的失真（THD）：失真越高提升越少，超過上限的頻段不提升，"
                                      "避免把喇叭推到更失真。需要從「匯入 REW…」匯入的測量（REW 有失真資料）。")
         r = row(c, self.g_thd_pct, "失真上限", "THD 到這個值就不再提升，一半以下照常提升；建議 3%。", sub=True)
@@ -719,6 +727,7 @@ class AdvancedDialog(QDialog):
                                   guard_bass_hz=self.g_bass_hz.value(), guard_slope_on=self.g_slope_on.isChecked(),
                                   guard_slope=self.g_slope.value(), guard_soft=self.g_soft.isChecked(),
                                   guard_confidence=self.g_conf.isChecked(),
+                                  guard_mag=self.g_mag.isChecked(), guard_mag_db=self.g_mag_db.value(),
                                   guard_thd=self.g_thd.isChecked(), guard_thd_pct=self.g_thd_pct.value(),
                                   strength=self.strength.currentText(), ep_window=self.epw.isChecked(),
                                   ep_cycles=self.epc.value(), ep_tmax_ms=self.ept.value(), fd_trunc=self.fdt.isChecked(),

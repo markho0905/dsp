@@ -102,10 +102,15 @@ def test_option_off_is_the_original_code_path():
                              capture_output=True, text=True, check=True).stdout
     except Exception:  # noqa: BLE001  (no git / no origin: nothing to compare against)
         return
-    ns = {}
-    start = old.index("def run_sweep(")
-    end = old.index("\ndef ", start + 1)
-    assert old[start:end].rstrip() == inspect.getsource(RM.run_sweep).rstrip()
+    def body(src):                      # the function up to its first non-indented line
+        lines = src[src.index("def run_sweep("):].splitlines()
+        out = [lines[0]]
+        for ln in lines[1:]:
+            if ln and not ln[0].isspace():
+                break
+            out.append(ln)
+        return "\n".join(out).rstrip()
+    assert body(old) == body(inspect.getsource(RM))
 
 
 def test_strong_reflection_does_not_break_the_clock_estimate():

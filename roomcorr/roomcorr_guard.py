@@ -284,6 +284,43 @@ def limit_preringing_bands(build, margins, active, bands=PRE_BANDS, ladder=SCALE
     return h, scales(level), m0, m
 
 
+# ---------------------------------------------------------------- magnitude fidelity of mixed-phase filters
+def magnitude_error(h, ref, f, nfft, fmin, fmax, bands=PRE_BANDS, n=600):
+    """How far the magnitude of FIR `h` is from that of FIR `ref`, on a log-spaced grid in fmin..fmax.
+    Returns ((worst_dB, its_frequency), {band centre: worst dB among the grid points nearest to that centre}).
+
+    Used with ref = the minimum-phase version of a mixed-phase filter: both realise the same designed magnitude,
+    so any difference is caused by the excess-phase correction - its pre-response is longer than the filter
+    delay and gets cut off at the start of the filter."""
+    from scipy.fft import rfft
+    f = np.asarray(f, float)
+    lo, hi = np.searchsorted(f, max(float(fmin), f[1])), np.searchsorted(f, min(float(fmax), f[-1]), "right") - 1
+    ix = np.unique(np.geomspace(max(lo, 1), max(hi, lo + 1), n).astype(int))
+    a = 20 * np.log10(np.abs(rfft(np.asarray(h, float), nfft))[ix] + 1e-12)
+    b = 20 * np.log10(np.abs(rfft(np.asarray(ref, float), nfft))[ix] + 1e-12)
+    e = np.abs(a - b)
+    k = int(np.argmax(e))
+    near = np.argmin(np.abs(np.log2(f[ix])[:, None] - np.log2(np.asarray(bands, float))[None, :]), axis=1)
+    per = {float(bands[j]): float(e[near == j].max()) for j in range(len(bands)) if np.any(near == j)}
+    return (float(e[k]), float(f[ix][k])), per
+
+
+def limit_magnitude_error(build, ref, f, nfft, fmin, fmax, max_db, active, weight=None):
+    """Scale the excess-phase correction down, band by band (limit_preringing_bands), until the filter's magnitude
+    is within max_db of `ref` (its minimum-phase version) everywhere in fmin..fmax.
+    build(scales) -> FIR with band k's phase correction multiplied by scales[k].
+    Returns (h, scales, (worst_before, its_frequency), (worst_after, its_frequency))."""
+    seen = {}
+
+    def margins(h):
+        worst, per = magnitude_error(h, ref, f, nfft, fmin, fmax)
+        seen["last"] = worst
+        seen.setdefault("first", worst)
+        return {fc: v - max_db for fc, v in per.items()}
+    h, sv, _, _ = limit_preringing_bands(build, margins, active, weight=weight)
+    return h, sv, seen["first"], magnitude_error(h, ref, f, nfft, fmin, fmax)[0]
+
+
 # ------------------------------------------------------------------ added: distortion guard (REW THD data)
 def thd_at(f, curve):
     """THD (%) of a [(freq, thd%), ...] curve on the frequencies f: log-frequency interpolation, end values held."""

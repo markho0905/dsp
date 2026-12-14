@@ -613,6 +613,24 @@ def design_filter(f, d, fs, nfft, a, common_ref):
                 guard.update(pre_self_before=worst(own(h_full))[0], pre_self_after=worst(own(h_cut))[0])
         else:
             h = build(1.0)
+        # --- magnitude fidelity: an excess-phase correction whose pre-response is longer than the filter delay is
+        # cut off at the start of the filter, and the filter's magnitude then no longer matches the designed
+        # correction (several dB at low-frequency modes).  Scale it down per band until the magnitude is back
+        # within guard_mag_db of the minimum-phase version of the same filter.
+        if bool(getattr(a, "guard_mag", False)) and mode == "mixed" and np.any(phi):
+            Wm = G.band_weights(f)
+            act = [k for k in range(len(G.PRE_BANDS)) if np.max(np.abs(phi) * Wm[k]) > 1e-3]
+            wts = np.array([float(np.sum(np.abs(phi) * Wm[k])) for k in range(len(G.PRE_BANDS))])
+            _, sv, m0, m1 = G.limit_magnitude_error(lambda v: build(v @ Wm)[:a.taps], build(0.0)[:a.taps], f, nfft,
+                                                    a.fmin, a.fmax, float(getattr(a, "guard_mag_db", 1.0)), act, wts)
+            reduced = any(sv[k] < 1.0 for k in act)
+            guard.update(mag_scale=float(min(sv[k] for k in act)) if act else 1.0,
+                         mag_scales={G.PRE_BANDS[k]: float(sv[k]) for k in act},
+                         mag_before=m0[0], mag_after=m1[0] if reduced else m0[0], mag_hz=m0[1])
+            if reduced:                              # otherwise h is left exactly as it was
+                sc_m = sv @ Wm
+                h = build(sc_m)
+                phi = phi * sc_m
         pm = getattr(a, "pre_ms", None)
         if pm is not None and pm < a.delay_ms:      # DRC-style pre-echo truncation
             p, n = int(np.argmax(np.abs(h))), int(pm * 1e-3 * fs)

@@ -396,3 +396,16 @@
   - `band_arrival_spread`：500 Hz–8 kHz 各倍頻帶直達聲抵達時間差。對數掃頻時間對應頻率，掉樣會讓其後的頻帶整體提早。
     REW 好資料 0.19 ms；11/8 壞資料 0.9–12.8 ms → 門檻 0.5 ms，納入 `ir_quality`；重複掃頻時剔除超標的那幾次
     （原本 `robust_average` 只比幅度，抓不到幅度相同、時間軸斷裂的情形——REW 論壇也有同樣案例）。
+
+
+## 2026-12-14 相位修正不扭曲幅度（`guard_mag`，預設打開——owner 明確要求改變原有行為）
+- 問題：混合相位濾波器的超額相位修正，預響應比濾波器延遲（預設 30 ms）長時會被截掉，濾波器幅度因此偏離設計。
+  owner 12/14 的 REW 量測（27 筆，3 位置 × L/R/LR × 3 次）用 main 設計：左聲道 65 Hz 預測 -12.5 dB 的凹洞
+  （原本 +17 dB 的峰被削過頭；自動最佳化的最大衰減 9 dB 也擋不住，因為不是幅度設計的問題）。
+- 做法（來自 owner 本機的 patch `roomcorr_本機修改備份.patch`，重新套到目前的 main）：`design_filter` 在 mixed 模式下，
+  以同幅度的最小相位版本為參考，`roomcorr_guard.limit_magnitude_error` 逐頻段（`PRE_BANDS`）縮小相位修正，
+  直到幅度誤差 ≤ `guard_mag_db`（預設 1 dB）。`design_text` 報告前後的最大偏差與各頻段保留的相位修正比例。
+- 同一份 REW 資料、自動最佳化：左 25–300 Hz 誤差 7.2 → 2.8 dB（main）→ 0.9 dB（guard_mag）；右 6.5 → 1.5 → 0.7 dB。
+  左聲道幅度偏差 18.0 → 1.0 dB（最嚴重在 66 Hz）。
+- 介面：進階設定「保護機制」→「相位修正不扭曲幅度」＋「幅度容許誤差」。舊的設定沒有這個鍵 → 視為打開。
+- 驗證：`tests/test_guard_mag.py`；`guard_mag=False` 時 std/night × plain/MIMO/modal 的濾波器與 `Analysis` M 和 main 逐點相同。
