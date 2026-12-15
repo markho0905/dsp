@@ -436,6 +436,10 @@ class AdvancedDialog(QDialog):
             d.setSingleStep(step)
             return d
         self.delay = dsp(5, 100, s["delay_ms"], " ms")
+        self.split = QCheckBox("左右聲道分別設定延遲")                    # added: per-channel delay
+        self.split.setChecked(bool(s.get("split_delay", False)))
+        self.delay_l = dsp(5, 100, s.get("delay_ms_L", 60.0), " ms")
+        self.delay_r = dsp(5, 100, s.get("delay_ms_R", 30.0), " ms")
         self.pfmax = dsp(0, 20000, s["phase_fmax"], " Hz", 100)
         self.dip = dsp(0, 30, s["dip"], " dB")
         self.pre = dsp(1, 100, s["pre_ms"], " ms")
@@ -451,6 +455,11 @@ class AdvancedDialog(QDialog):
         c = card("濾波器設計", "目前模式的基本參數；改了會重新設計濾波器。")
         row(c, self.delay, "混合相位的濾波器延遲",
             "混合相位模式下濾波器的延遲（播放會晚這麼多）。越長能修正的相位越多，但延遲越大。建議 20–40 ms。")
+        row(c, self.split, help_text="打開後左右聲道各用自己的延遲設計（上面的延遲不用），延遲較短的一邊在濾波器前面"
+                                     "補上差值（MIMO 支援濾波器一起補），兩邊總延遲都等於較長的那個，左右時間不會錯開。")
+        rs = [row(c, self.delay_l, "左聲道延遲", "左聲道（含它送到右喇叭的 MIMO 支援）設計用的延遲。", sub=True),
+              row(c, self.delay_r, "右聲道延遲", "右聲道（含它送到左喇叭的 MIMO 支援）設計用的延遲。", sub=True)]
+        follow(self.split, rs)
         row(c, self.pfmax, "相位修正上限",
             "只修正這個頻率以下的相位（0＝不修相位，最高可到 20 kHz）。高頻相位受位置影響大，建議 300–500 Hz。")
         row(c, self.dip, "避免填深谷",
@@ -715,7 +724,8 @@ class AdvancedDialog(QDialog):
                     min(body.sizeHint().height() + 90, hmax))
 
     def accept(self):
-        self.win.update_many(dict(delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
+        self.win.update_many(dict(split_delay=self.split.isChecked(), delay_ms_L=self.delay_l.value(),
+                                  delay_ms_R=self.delay_r.value(), delay_ms=self.delay.value(), phase_fmax=self.pfmax.value(), dip=self.dip.value(),
                                   pre_ms=self.pre.value(), headroom=self.head.value(), align=self.align.isChecked(),
                                   mimo=self.mimo_on.isChecked(),
                                   mimo_fmax=self.mimo_fmax.value(), mimo_support=self.mimo_sup.value() / 100.0,

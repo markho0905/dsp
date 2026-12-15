@@ -409,3 +409,18 @@
   左聲道幅度偏差 18.0 → 1.0 dB（最嚴重在 66 Hz）。
 - 介面：進階設定「保護機制」→「相位修正不扭曲幅度」＋「幅度容許誤差」。舊的設定沒有這個鍵 → 視為打開。
 - 驗證：`tests/test_guard_mag.py`；`guard_mag=False` 時 std/night × plain/MIMO/modal 的濾波器與 `Analysis` M 和 main 逐點相同。
+
+## 2026-12-15 左右聲道分別設定延遲（`split_delay`，預設關閉）
+- 起因：owner 在中間位置實測（REW、開著校正）比較全部 30 ms 與全部 60 ms：60 ms 左聲道 63 Hz 拖尾 151→79 ms，
+  但右聲道低頻離目標更遠（80–100 Hz −6.6→−8.3 dB）。想要左 60、右 30。
+- 設定：`split_delay`、`delay_ms_L`（預設 60）、`delay_ms_R`（預設 30）；進階設定「濾波器設計」裡，延遲下方。
+- `params_from_settings`：打開時 `p.delay_by_ch = {L, R}`，`p.delay_ms = max`（總延遲；`pre_ms` 依它判斷，
+  `design_filter` 再以各聲道自己的延遲判斷是否截預響應）。
+- `Analysis.design`：每聲道用 `delay_ms = delay_by_ch[ch]` 的參數複本呼叫 `design_filter`（含模態等化那條路）；
+  `_mimo` 的目標相位延遲 `lat` 依「來源聲道」取，所以主濾波器和它送出的支援濾波器用同一個延遲。
+  MIMO 之後、相位工具與左右時間對齊之前，延遲較短的聲道把 `hs[ch]` 和來源是它的 `hx[ch+oth]` 前面補差值
+  （`ds.delay_pad`）→ 兩聲道峰值都在較長的延遲；`engine.filter_latency` 因此自動得到正確的 bypass 延遲。
+- 驗證：`tests/test_split_delay.py`（關閉＝原設計；左右相同延遲＝一般設計；左 60／右 30 時右聲道＝30 ms 設計右移 30 ms、
+  左聲道＝60 ms 設計，MIMO 支援濾波器亦同；兩聲道峰值與 filter_latency 都是 60 ms）。選項關閉時 std/night ×
+  plain/MIMO/modal 與 `Analysis` M 和 main 逐點相同。
+- owner 12/14 三點資料試算（MIMO 150 Hz 90%、餘量 3 dB）：3 點平均幅度的預測三種設定都在 0.2 dB 內，差異在時域與單點，需實測。
