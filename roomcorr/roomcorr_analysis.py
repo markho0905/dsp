@@ -39,6 +39,9 @@ BASE_SETTINGS = dict(preset="平坦", bass=0.0, knee=100.0, tilt=0.0, fmax=5000.
                      # magnitude fidelity of mixed-phase filters (on by default: without it a phase correction that
                      # does not fit in the filter delay bends the filter's magnitude by several dB)
                      guard_mag=True, guard_mag_db=1.0,
+                     # 左右聲道分別設定延遲 (off by default): each channel designed with its own mixed-phase delay,
+                     # the shorter one padded at the start so both channels have the same total latency
+                     split_delay=False, delay_ms_L=60.0, delay_ms_R=30.0,
                      mimo_mode="space", modal=False, modal_t60=0.0, modal_fmax=200.0,
                      guard_pre=False, guard_pre_db=-30.0, guard_pre_bands=False, guard_pre_self=False,
                      guard_pre_self_db=-20.0, guard_bass=False, guard_bass_hz=0.0, guard_slope_on=False,
@@ -104,6 +107,16 @@ def target_points_from(s):
 
 
 def params_from_settings(s):
+    p = _params_from_settings(s)
+    if s.get("split_delay", False):          # added: per-channel delay (左右聲道分別設定延遲)
+        dl, dr = float(s.get("delay_ms_L", s["delay_ms"])), float(s.get("delay_ms_R", s["delay_ms"]))
+        p.delay_by_ch = {"L": dl, "R": dr}
+        p.delay_ms = max(dl, dr)             # total latency of both channels after padding
+        p.pre_ms = float(s["pre_ms"]) if s["pre_ms"] < p.delay_ms else None
+    return p
+
+
+def _params_from_settings(s):
     mode = s["phase"]
     return make_params(taps=int(s["taps"]), fmin=float(s.get("fmin", 25.0)), fmax=float(s["fmax"]),
                        max_boost=float(s["max_boost"]) if s["limit_boost"] else 12.0, max_cut=float(s["max_cut"]),
@@ -424,7 +437,8 @@ class Analysis:
         bsk = R.band_strength_curve(fk, p)          # 分頻段校正: the MIMO contribution follows the per-band strength
         if bsk is not None:
             w = w * bsk
-        lat = (p.taps // 2 / fs) if getattr(p, "phase_mode", "mixed") == "linear" else p.delay_ms * 1e-3
+        lat0 = (p.taps // 2 / fs) if getattr(p, "phase_mode", "mixed") == "linear" else p.delay_ms * 1e-3
+        dch = getattr(p, "delay_by_ch", None)
         strength = float(np.clip(getattr(p, "mimo_support", 1.0), 0.0, 1.0))
         H = {c: np.stack([q["H" + c][:k1] for q in prs]) for c in "LR"}              # M x K
         F = {c: rfft(hs[c], nfft) for c in "LR"}
@@ -438,6 +452,8 @@ class Analysis:
         out_h, out_x = {}, {}
         for src in "LR":
             oth = "R" if src == "L" else "L"
+            # per-channel delay: the primary and its support path are designed with the source channel's delay
+            lat = dch[src] * 1e-3 if (dch and getattr(p, "phase_mode", "mixed") == "mixed") else lat0
             Fp = F[src][:k1]
             own = H[src] * Fp[None, :]                                           # what the SISO filter achieves
             # direct-sound arrival of the primary speaker at each position (inside the pair window)
@@ -561,7 +577,9 @@ class Analysis:
             # cut only (Acourate: everything under the target is left alone); a downward shift is just a level
             # offset, so design_filter widens max_cut by it
             p = SimpleNamespace(**dict(vars(p), under_shift=shift, max_boost=0.0))
+        dch = getattr(p, "delay_by_ch", None) if getattr(p, "phase_mode", "mixed") == "mixed" else None
         for ch in "LR":
+            pc = SimpleNamespace(**dict(vars(p), delay_ms=dch[ch])) if dch else p    # added: per-channel delay
             d = data[ch]
             if getattr(p, "guard_thd", False) and self.thd.get(ch):
                 d = dict(d, thd=self.thd[ch])        # added: distortion guard data for design_filter
@@ -584,16 +602,25 @@ class Analysis:
                 if ew:
                     de = self.data_for(*ew)[ch]
                     d2["Hv"], d2["coh"] = de["Hv"] * Mf, de["coh"]
-                h, info[ch] = R.design_filter(f, d2, fs, nfft, p, common)
+                h, info[ch] = R.design_filter(f, d2, fs, nfft, pc, common)
                 h = np.fft.irfft(rfft(h, nfft) * Mf, nfft)[:p.taps]
                 k = p.taps // 5
                 h[-k:] *= 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
                 hs[ch] = h
             else:
-                hs[ch], info[ch] = R.design_filter(f, d, fs, nfft, p, common)
+                hs[ch], info[ch] = R.design_filter(f, d, fs, nfft, pc, common)
         mimo_used = False
         if getattr(p, "mimo", False):
             hs, hx, mimo_used = self._mimo(p, hs, info)
+        pad = {"L": 0, "R": 0}
+        if dch:                                  # added: pad the shorter-delay channel (and the support paths it
+            for ch in "LR":                      # feeds) so both channels reach the same total latency
+                pad[ch] = int(round((p.delay_ms - dch[ch]) * 1e-3 * fs))
+                if pad[ch] > 0:
+                    hs[ch] = np.concatenate([np.zeros(pad[ch]), hs[ch]])[:p.taps]
+            for key in list(hx):
+                if pad[key[0]] > 0:
+                    hx[key] = np.concatenate([np.zeros(pad[key[0]]), hx[key]])[:p.taps]
         phase_info = None
         if any(getattr(p, k, False) for k in ("xo_phase", "vba", "ap_match")):   # added: all-pass / VBA steps
             import roomcorr_phase as PH
@@ -661,7 +688,7 @@ class Analysis:
                                scale=scale, shift=shift, per=per, comb=comb, tgt_rel=tgt_rel, params=p, Ft=Ft, Fx=Fx,
                                mimo_used=mimo_used, mimo_stats=mimo_stats, info=info, modal_used=modal_used,
                                decay=self._decay_stats(hs, hx) if modal_used else None, risk=risk,
-                               phase_info=phase_info, under=under)
+                               phase_info=phase_info, under=under, delay_pad=pad)
 
     def _decay_stats(self, hs, hx):
         """Predicted low-frequency ringing at the centre position, before and after the filters:
@@ -736,6 +763,13 @@ class Analysis:
             out.append(f"{name}喇叭 與目標的 RMS 誤差：{p.fmin:.0f}–300 Hz {b1:.1f} → {a1:.1f} dB；"
                        f"300–{p.fmax:.0f} Hz {b2:.1f} → {a2:.1f} dB（預測，平均響應）")
         lat = p.taps / 2 / self.fs * 1000 if getattr(p, "phase_mode", "mixed") == "linear" else p.delay_ms
+        dch = getattr(p, "delay_by_ch", None)
+        if dch and getattr(p, "phase_mode", "mixed") == "mixed":
+            pd = getattr(ds, "delay_pad", {}) or {}
+            padded = [f"{'左' if c == 'L' else '右'}聲道前面補 {pd[c] / self.fs * 1000:.0f} ms" for c in "LR" if pd.get(c)]
+            out.append(f"左右分別延遲：左 {dch['L']:.0f} ms、右 {dch['R']:.0f} ms 設計"
+                       + (f"，{'、'.join(padded)}（含 MIMO 支援濾波器）" if padded else "")
+                       + f"，兩聲道總延遲都是 {p.delay_ms:.0f} ms")
         bo = [ds.info[c].get("bass_off", 0.0) for c in "LR"]
         if getattr(p, "keep_bass", False):
             out.append(f"低頻音量基準：保留原本低頻能量（目標在 300 Hz 以下平移 左 {bo[0]:+.1f}、右 {bo[1]:+.1f} dB，"

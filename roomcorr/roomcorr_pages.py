@@ -827,7 +827,12 @@ class FilterPage(QWidget):
         elif s["phase"] == "min":
             self.info.setText("最小相位：沒有預振鈴，不修正相位（延遲接近 0）。")
         else:
-            self.info.setText(f"混合：最小相位的幅度修正，加上 {s['phase_fmax']:.0f} Hz 以下的相位修正，延遲約 {s['delay_ms']:.0f} ms。")
+            if s.get("split_delay", False):     # added: per-channel delay
+                dl, dr = float(s.get("delay_ms_L", 60.0)), float(s.get("delay_ms_R", 30.0))
+                self.info.setText(f"混合：最小相位的幅度修正，加上 {s['phase_fmax']:.0f} Hz 以下的相位修正；左 {dl:.0f} ms、"
+                                  f"右 {dr:.0f} ms 設計，補齊後兩聲道延遲都約 {max(dl, dr):.0f} ms。")
+            else:
+                self.info.setText(f"混合：最小相位的幅度修正，加上 {s['phase_fmax']:.0f} Hz 以下的相位修正，延遲約 {s['delay_ms']:.0f} ms。")
 
     def refresh_mounted(self):
         """Show the filter that is mounted for the current mode (the saved profile the engine plays)."""
